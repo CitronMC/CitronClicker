@@ -30,6 +30,9 @@ pub fn begin_timer_period() {}
 pub fn small_icon_px() -> u32 {
     24
 }
+// no equivalent under x11/wayland yet; the ui-side toggles still work, they just no-op here.
+pub fn set_screen_capture_excluded(_excluded: bool) {}
+pub fn set_taskbar_hidden(_hidden: bool) {}
 
 /// create the virtual mouse and spawn a reader thread per physical input device. returns 0 (the
 /// windows backend returns a thread id here; linux doesn't need one).
