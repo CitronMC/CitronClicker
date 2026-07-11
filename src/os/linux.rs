@@ -1,14 +1,8 @@
-//! linux input backend. synthetic clicks + motion go through a uinput virtual mouse; the physical
-//! mouse button and keyboard keys are read from evdev. both sit below the display server, so this
-//! works on x11 AND wayland (unlike XTest, which wayland blocks).
-//!
-//! needs read/write on /dev/input/* and /dev/uinput — add the user to the `input` group
-//! (`sudo usermod -aG input $USER`, then re-login) or run as root. without it the readers/uinput
-//! silently fail and the clicker just won't do anything.
-//!
-//! window-aware features aren't here yet: there's no portable way to read the focused window on
-//! wayland, so only-in-game, avoid-gui and the mc badge are effectively no-ops on linux (the
-//! clicker runs on whatever's focused while you hold the button).
+//! linux input backend: uinput virtual mouse for synthetic clicks, evdev for the physical mouse
+//! and keyboard. sits below the display server so it works on x11 and wayland (unlike XTest).
+//! needs read/write on /dev/input/* and /dev/uinput (add the user to the `input` group or run as
+//! root, else it silently no-ops). window-aware features (only-in-game, avoid-gui, mc badge) are
+//! no-ops: no portable focused-window query on wayland.
 
 use evdev::{
     AttributeSet, Device, EventType, InputEvent, InputEventKind, Key, RelativeAxisType,

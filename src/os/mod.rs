@@ -1,5 +1,4 @@
-//! os input layer. win32 in `win` (cfg windows), evdev/uinput in `linux` (cfg linux), and a
-//! no-op `stub` for everything else, so the rest of the app compiles everywhere.
+//! os input layer: `win` (win32), `linux` (evdev/uinput), `stub` (no-op), selected by cfg.
 
 #[cfg(windows)]
 mod win;
