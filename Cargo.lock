@@ -715,6 +715,7 @@ dependencies = [
  "egui_extras",
  "evdev",
  "image",
+ "libc",
  "rfd",
  "rodio",
  "serde",

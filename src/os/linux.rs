@@ -1,5 +1,8 @@
 //! linux input backend: uinput virtual mouse for synthetic clicks, evdev for the physical mouse
 //! and keyboard. sits below the display server so it works on x11 and wayland (unlike XTest).
+//! for hold-to-click on wayland we EVIOCGRAB the physical mouse while the clicker is active and
+//! forward its motion/wheel/other buttons through the virtual mouse, swallowing the held target
+//! button, otherwise libinput keeps that button logically down and masks our injected clicks.
 //! needs read/write on /dev/input/* and /dev/uinput (add the user to the `input` group or run as
 //! root, else it silently no-ops). window-aware features (only-in-game, avoid-gui, mc badge) are
 //! no-ops: no portable focused-window query on wayland.
@@ -9,6 +12,7 @@ use evdev::{
     uinput::{VirtualDevice, VirtualDeviceBuilder},
 };
 use std::io;
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -17,6 +21,9 @@ static UINPUT: Mutex<Option<VirtualDevice>> = Mutex::new(None);
 static PHYS_LMB: AtomicBool = AtomicBool::new(false);
 static PHYS_RMB: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+// which physical buttons to grab away from the compositor (a hold-mode clicker on that side)
+static CAPTURE_LEFT: AtomicBool = AtomicBool::new(false);
+static CAPTURE_RIGHT: AtomicBool = AtomicBool::new(false);
 // evdev codes of keys/buttons (other than left/right) currently held down
 static HELD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
@@ -33,7 +40,7 @@ pub fn set_taskbar_hidden(_hidden: bool) {}
 pub fn start_input_hook() -> u32 {
     RUNNING.store(true, Ordering::SeqCst);
 
-    // grab the physical devices BEFORE creating our virtual one, so the readers never read our own
+    // enumerate physical devices BEFORE creating our virtual one so the readers never read our own
     // synthetic events (no feedback loop).
     let devices: Vec<Device> = evdev::enumerate()
         .map(|(_, d)| d)
@@ -47,7 +54,13 @@ pub fn start_input_hook() -> u32 {
     *UINPUT.lock().unwrap() = build_virtual_mouse().ok();
 
     for dev in devices {
-        thread::spawn(move || reader_loop(dev));
+        // a real relative-pointer mouse (REL_X + a left button) is grab-capable; touchpads (ABS)
+        // and keyboards are read-only.
+        let is_mouse = dev.supported_keys().is_some_and(|k| k.contains(Key::BTN_LEFT))
+            && dev
+                .supported_relative_axes()
+                .is_some_and(|r| r.contains(RelativeAxisType::REL_X));
+        thread::spawn(move || reader_loop(dev, is_mouse));
     }
     0
 }
@@ -57,13 +70,30 @@ pub fn stop_input_hook(_tid: u32) {
 }
 
 fn build_virtual_mouse() -> io::Result<VirtualDevice> {
+    // must declare every button/axis we might forward from the grabbed physical mouse, not just the
+    // ones we synthesize, so the user's real clicks/scroll/motion still get through while grabbed.
     let mut keys = AttributeSet::<Key>::new();
-    keys.insert(Key::BTN_LEFT);
-    keys.insert(Key::BTN_RIGHT);
-    keys.insert(Key::BTN_MIDDLE);
+    for b in [
+        Key::BTN_LEFT,
+        Key::BTN_RIGHT,
+        Key::BTN_MIDDLE,
+        Key::BTN_SIDE,
+        Key::BTN_EXTRA,
+        Key::BTN_FORWARD,
+        Key::BTN_BACK,
+        Key::BTN_TASK,
+    ] {
+        keys.insert(b);
+    }
     let mut rel = AttributeSet::<RelativeAxisType>::new();
-    rel.insert(RelativeAxisType::REL_X);
-    rel.insert(RelativeAxisType::REL_Y);
+    for a in [
+        RelativeAxisType::REL_X,
+        RelativeAxisType::REL_Y,
+        RelativeAxisType::REL_WHEEL,
+        RelativeAxisType::REL_HWHEEL,
+    ] {
+        rel.insert(a);
+    }
     VirtualDeviceBuilder::new()?
         .name("Citron v2 Virtual Mouse")
         .with_keys(&keys)?
@@ -71,35 +101,112 @@ fn build_virtual_mouse() -> io::Result<VirtualDevice> {
         .build()
 }
 
-fn reader_loop(mut dev: Device) {
+fn reader_loop(mut dev: Device, is_mouse: bool) {
+    let fd = dev.as_raw_fd();
+    let mut grabbed = false;
     while RUNNING.load(Ordering::SeqCst) {
+        // grab the mouse exclusively while a hold-mode clicker is active, ungrab otherwise. the grab
+        // takes the physical button out of libinput's aggregate state so it can't mask our clicks.
+        if is_mouse {
+            let want = CAPTURE_LEFT.load(Ordering::SeqCst) || CAPTURE_RIGHT.load(Ordering::SeqCst);
+            if want && !grabbed {
+                grabbed = dev.grab().is_ok();
+            } else if !want && grabbed {
+                let _ = dev.ungrab();
+                grabbed = false;
+            }
+        }
+        // short poll so we keep re-checking the grab state (and release it promptly) instead of
+        // blocking forever in fetch_events.
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 20) } <= 0 {
+            continue;
+        }
         let events = match dev.fetch_events() {
             Ok(e) => e,
             Err(_) => {
-                thread::sleep(std::time::Duration::from_millis(50));
+                thread::sleep(std::time::Duration::from_millis(20));
                 continue;
             }
         };
+        // while grabbed, forward the user's real input (except the swallowed target button) through
+        // the virtual mouse so their cursor/scroll/other buttons keep working.
+        let mut fwd: Vec<InputEvent> = Vec::new();
         for ev in events {
-            if let InputEventKind::Key(key) = ev.kind() {
-                let down = ev.value() != 0; // 1 press, 2 autorepeat, 0 release
-                match key {
-                    Key::BTN_LEFT => PHYS_LMB.store(down, Ordering::SeqCst),
-                    Key::BTN_RIGHT => PHYS_RMB.store(down, Ordering::SeqCst),
-                    other => {
-                        let code = other.code();
-                        let mut held = HELD.lock().unwrap();
-                        if down {
-                            if !held.contains(&code) {
-                                held.push(code);
+            match ev.kind() {
+                InputEventKind::Key(key) => {
+                    let down = ev.value() != 0; // 1 press, 2 autorepeat, 0 release
+                    match key {
+                        Key::BTN_LEFT => {
+                            PHYS_LMB.store(down, Ordering::SeqCst);
+                            if grabbed && !CAPTURE_LEFT.load(Ordering::SeqCst) {
+                                fwd.push(ev);
                             }
-                        } else {
-                            held.retain(|&c| c != code);
+                        }
+                        Key::BTN_RIGHT => {
+                            PHYS_RMB.store(down, Ordering::SeqCst);
+                            if grabbed && !CAPTURE_RIGHT.load(Ordering::SeqCst) {
+                                fwd.push(ev);
+                            }
+                        }
+                        other => {
+                            set_held(other.code(), down);
+                            if grabbed && forwardable(other) {
+                                fwd.push(ev);
+                            }
                         }
                     }
                 }
+                InputEventKind::RelativeAxis(axis) => {
+                    if grabbed
+                        && matches!(
+                            axis,
+                            RelativeAxisType::REL_X
+                                | RelativeAxisType::REL_Y
+                                | RelativeAxisType::REL_WHEEL
+                                | RelativeAxisType::REL_HWHEEL
+                        )
+                    {
+                        fwd.push(ev);
+                    }
+                }
+                _ => {}
             }
         }
+        if grabbed && !fwd.is_empty() {
+            emit(&fwd);
+        }
+    }
+    if grabbed {
+        let _ = dev.ungrab();
+    }
+}
+
+// mouse buttons (beyond left/right) our virtual device declares, so forwarding them is valid
+fn forwardable(k: Key) -> bool {
+    matches!(
+        k,
+        Key::BTN_MIDDLE
+            | Key::BTN_SIDE
+            | Key::BTN_EXTRA
+            | Key::BTN_FORWARD
+            | Key::BTN_BACK
+            | Key::BTN_TASK
+    )
+}
+
+fn set_held(code: u16, down: bool) {
+    let mut held = HELD.lock().unwrap();
+    if down {
+        if !held.contains(&code) {
+            held.push(code);
+        }
+    } else {
+        held.retain(|&c| c != code);
     }
 }
 
@@ -109,6 +216,13 @@ pub fn physical_button_held(is_left: bool) -> bool {
     } else {
         PHYS_RMB.load(Ordering::SeqCst)
     }
+}
+
+/// which physical buttons the hold-mode clicker should grab away from the compositor. the reader
+/// threads grab the mouse whenever either is set. afk mode holds nothing, so it passes false.
+pub fn set_capture(left: bool, right: bool) {
+    CAPTURE_LEFT.store(left, Ordering::SeqCst);
+    CAPTURE_RIGHT.store(right, Ordering::SeqCst);
 }
 
 fn emit(events: &[InputEvent]) {
@@ -164,6 +278,7 @@ fn vk_to_evdev(vk: i32) -> Option<u16> {
         0x14 => K::KEY_CAPSLOCK,
         0x1B => K::KEY_ESC,
         0x20 => K::KEY_SPACE,
+        0x2D => K::KEY_INSERT,
         0x30 => K::KEY_0,
         0x31 => K::KEY_1,
         0x32 => K::KEY_2,

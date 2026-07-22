@@ -45,6 +45,9 @@ pub fn begin_timer_period() {
     }
 }
 
+// linux-only: grabbing the physical mouse to unmask injected clicks. windows doesn't need it.
+pub fn set_capture(_left: bool, _right: bool) {}
+
 /// tray icon size for the current dpi (16px @ 100%, 24 @ 150%). render at exactly this so the
 /// shell draws it 1:1 instead of rescaling.
 pub fn small_icon_px() -> u32 {

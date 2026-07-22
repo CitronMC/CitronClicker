@@ -396,6 +396,7 @@ fn key_poll_loop(
             taskbar_was = true;
             sig.suspend_left.store(false, Ordering::Relaxed);
             sig.suspend_right.store(false, Ordering::Relaxed);
+            os::set_capture(false, false);
             thread::sleep(Duration::from_millis(10));
             continue;
         }
@@ -409,6 +410,14 @@ fn key_poll_loop(
         sig.suspend_right.store(
             snap.right.suspend_vk != 0 && os::key_held(snap.right.suspend_vk),
             Ordering::Relaxed,
+        );
+
+        // linux: grab the physical mouse while a hold-mode clicker is enabled so the held button
+        // can't mask injected clicks under wayland. afk mode holds nothing, so it doesn't grab.
+        let panicking = sig.panic.load(Ordering::Relaxed);
+        os::set_capture(
+            snap.left.enabled && !snap.left.afk && !panicking,
+            snap.right.enabled && !snap.right.afk && !panicking,
         );
 
         // flip the live config here so the clicker stops/starts instantly, without waiting on a ui
