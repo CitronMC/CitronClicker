@@ -1,4 +1,13 @@
-# Linux/Wayland input — status & fix plan
+# Linux/Wayland input: status & fix plan
+
+> UPDATE 2026-07-22: Fix A (grab + forward) is now IMPLEMENTED in `src/os/linux.rs`. While a
+> hold-mode clicker is enabled, the physical mouse is EVIOCGRAB'd and its motion/wheel/other
+> buttons are forwarded through the virtual mouse, with the held target button swallowed, so
+> libinput no longer masks the injected clicks. AFK mode is unaffected (it holds nothing, no grab).
+> Driven by `os::set_capture(left, right)` from the engine's key_poll_loop. Compiles on CI; still
+> needs behavioural testing in the Wayland VM: confirm hold-to-click now registers, that motion /
+> scroll / right-click still work while the clicker is on, and that toggling the clicker off (or the
+> panic key) releases the mouse.
 
 ## Status (verified 2026-06-25, VirtualBox Ubuntu 24.04, Wayland)
 
