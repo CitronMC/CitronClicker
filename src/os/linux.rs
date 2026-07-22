@@ -161,15 +161,12 @@ fn reader_loop(mut dev: Device, is_mouse: bool) {
                         }
                     }
                 }
-                InputEventKind::RelativeAxis(axis) => {
+                InputEventKind::RelAxis(axis) => {
                     if grabbed
-                        && matches!(
-                            axis,
-                            RelativeAxisType::REL_X
-                                | RelativeAxisType::REL_Y
-                                | RelativeAxisType::REL_WHEEL
-                                | RelativeAxisType::REL_HWHEEL
-                        )
+                        && (axis == RelativeAxisType::REL_X
+                            || axis == RelativeAxisType::REL_Y
+                            || axis == RelativeAxisType::REL_WHEEL
+                            || axis == RelativeAxisType::REL_HWHEEL)
                     {
                         fwd.push(ev);
                     }
