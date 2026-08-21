@@ -212,6 +212,7 @@ enum Tab {
 enum BindSlot {
     Suspend,
     Hotkey,
+    Trigger,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -263,6 +264,9 @@ struct Clicker {
     afk: bool,
     #[serde(default)]
     double_click: bool,
+    /// button to hold instead of this clicker's own. empty = default.
+    #[serde(default)]
+    trigger: String,
 }
 
 /// blockhit settings: tap right click just after a hit so the sword blocks between attacks
@@ -362,6 +366,16 @@ struct CitronApp {
     screen_applied: Option<bool>,
 }
 
+/// empty or "Default" means the clicker keeps its own mouse button as the trigger
+fn trigger_vk_of(name: &str) -> i32 {
+    let n = name.trim();
+    if n.is_empty() || n.eq_ignore_ascii_case("default") {
+        0
+    } else {
+        engine::vk_from_name(n)
+    }
+}
+
 fn snap_of(ck: &Clicker, is_left: bool) -> ClickerSnap {
     ClickerSnap {
         enabled: ck.enabled,
@@ -375,6 +389,7 @@ fn snap_of(ck: &Clicker, is_left: bool) -> ClickerSnap {
         only_ingame: ck.only_ingame,
         afk: ck.afk,
         double_click: ck.double_click,
+        trigger_vk: trigger_vk_of(&ck.trigger),
         suspend_vk: engine::vk_from_name(&ck.suspend),
         hotkey_vk: engine::vk_from_name(&ck.hotkey),
         is_left,
@@ -409,6 +424,7 @@ impl CitronApp {
             only_ingame: true,
             afk: false,
             double_click: false,
+            trigger: "Default".into(),
         };
         let right = Clicker {
             enabled: false,
@@ -424,6 +440,7 @@ impl CitronApp {
             only_ingame: true,
             afk: false,
             double_click: false,
+            trigger: "Default".into(),
         };
         let audio = audio::AudioHandle::spawn();
         let engine = EngineHandle::start(
@@ -1150,6 +1167,19 @@ fn button_name(b: egui::PointerButton) -> &'static str {
     }
 }
 
+fn three_col(
+    ui: &mut egui::Ui,
+    a: impl FnOnce(&mut egui::Ui),
+    b: impl FnOnce(&mut egui::Ui),
+    c: impl FnOnce(&mut egui::Ui),
+) {
+    ui.columns(3, |col| {
+        a(&mut col[0]);
+        b(&mut col[1]);
+        c(&mut col[2]);
+    });
+}
+
 fn two_col(ui: &mut egui::Ui, a: impl FnOnce(&mut egui::Ui), b: impl FnOnce(&mut egui::Ui)) {
     ui.columns(2, |c| {
         a(&mut c[0]);
@@ -1241,6 +1271,7 @@ impl eframe::App for CitronApp {
                         match slot {
                             BindSlot::Suspend => ck.suspend = name,
                             BindSlot::Hotkey => ck.hotkey = name,
+                            BindSlot::Trigger => ck.trigger = name,
                         }
                     }
                     RebindTarget::Panic => self.panic_key = name,
@@ -1396,6 +1427,7 @@ impl CitronApp {
         let mut warn = false;
         let mut arm_susp = false;
         let mut arm_hot = false;
+        let mut arm_trig = false;
         let ck = if is_left { &mut self.left } else { &mut self.right };
         let title = if is_left { "LEFT CLICKER" } else { "RIGHT CLICKER" };
 
@@ -1439,10 +1471,28 @@ impl CitronApp {
 
         ui.add_space(12.0);
 
-        two_col(
+        // three across so the extra bind doesn't add another row to the tab
+        let trig_label = if ck.trigger.trim().is_empty() {
+            "Default"
+        } else {
+            ck.trigger.as_str()
+        };
+        three_col(
             ui,
             |ui| {
-                option_row(ui, ic::PAUSE, "Suspend key", "Hold to pause", accent, |ui| {
+                option_row(ui, ic::MOUSE, "Trigger", "", accent, |ui| {
+                    if bind_chip(
+                        ui,
+                        trig_label,
+                        listening_for(rebind, is_left, BindSlot::Trigger),
+                        accent,
+                    ) {
+                        arm_trig = true;
+                    }
+                })
+            },
+            |ui| {
+                option_row(ui, ic::PAUSE, "Suspend", "", accent, |ui| {
                     if bind_chip(
                         ui,
                         ck.suspend.as_str(),
@@ -1454,7 +1504,7 @@ impl CitronApp {
                 })
             },
             |ui| {
-                option_row(ui, ic::KEYBOARD, "Toggle hotkey", "Click to rebind", accent, |ui| {
+                option_row(ui, ic::KEYBOARD, "Hotkey", "", accent, |ui| {
                     if bind_chip(
                         ui,
                         ck.hotkey.as_str(),
@@ -1532,6 +1582,9 @@ impl CitronApp {
             self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
         } else if arm_hot {
             self.rebind = Some(RebindTarget::Clicker { is_left, slot: BindSlot::Hotkey });
+            self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
+        } else if arm_trig {
+            self.rebind = Some(RebindTarget::Clicker { is_left, slot: BindSlot::Trigger });
             self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
         }
     }

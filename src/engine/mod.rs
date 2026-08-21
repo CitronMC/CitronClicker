@@ -44,6 +44,8 @@ pub struct ClickerSnap {
     pub afk: bool,
     /// double-click: fire a quick second click a few ms after each one (each press reads as two)
     pub double_click: bool,
+    /// button/key that has to be held to click. 0 = this clicker's own mouse button.
+    pub trigger_vk: i32,
     pub suspend_vk: i32,
     pub hotkey_vk: i32,
     pub is_left: bool,
@@ -229,17 +231,25 @@ impl ClickScheduler {
     }
 }
 
-/// accurate wait that bails early if the engine stops or (unless in afk mode) the button is released
-fn precise_delay(ms: f64, sig: &EngineSignals, is_left: bool, require_hold: bool) {
+/// is this clicker's trigger held? remapping it (say to a side button) leaves the real mouse
+/// button free, so you can still break blocks without turning the clicker off.
+fn trigger_held(snap: &ClickerSnap) -> bool {
+    if snap.trigger_vk == 0 {
+        os::physical_button_held(snap.is_left)
+    } else {
+        os::key_held(snap.trigger_vk)
+    }
+}
+
+/// accurate wait that bails early if the engine stops or (unless in afk mode) the trigger is released
+fn precise_delay(ms: f64, sig: &EngineSignals, snap: &ClickerSnap, require_hold: bool) {
     if ms <= 0.0 {
         return;
     }
     let start = Instant::now();
     let target = Duration::from_secs_f64(ms / 1000.0);
     loop {
-        if !sig.running.load(Ordering::Relaxed)
-            || (require_hold && !os::physical_button_held(is_left))
-        {
+        if !sig.running.load(Ordering::Relaxed) || (require_hold && !trigger_held(snap)) {
             break;
         }
         let elapsed = start.elapsed();
@@ -291,7 +301,7 @@ fn clicker_loop(
         let gui_block = snap.avoid_gui && snap.only_ingame && os::cursor_visible();
         // afk mode drops the hold-to-click requirement: once enabled (and gated by focus/suspend/
         // avoid-gui), it clicks on its own. otherwise the physical button must be held.
-        let hold = snap.afk || os::physical_button_held(is_left);
+        let hold = snap.afk || trigger_held(&snap);
         let should = snap.enabled
             && !sig.panic.load(Ordering::Relaxed)
             && !sig.capturing.load(Ordering::Relaxed)
@@ -317,8 +327,8 @@ fn clicker_loop(
             if audio_cfg.separate {
                 play_click(&audio, audio_cfg);
             }
-            precise_delay(comp_up, &sig, is_left, !snap.afk);
-            if !snap.afk && !os::physical_button_held(is_left) {
+            precise_delay(comp_up, &sig, &snap, !snap.afk);
+            if !snap.afk && !trigger_held(&snap) {
                 continue; // released mid-cycle; next loop's else emits the trailing up
             }
             os::click_down(is_left);
@@ -334,16 +344,16 @@ fn clicker_loop(
                 // click; a 2-3ms blip gets swallowed and just reads as one held press.
                 let dh = rng.range(5, 9) as f64;
                 let dg = rng.range(12, 20) as f64;
-                precise_delay(dh, &sig, is_left, !snap.afk);
+                precise_delay(dh, &sig, &snap, !snap.afk);
                 os::click_up(is_left);
-                precise_delay(dg, &sig, is_left, !snap.afk);
-                if snap.afk || os::physical_button_held(is_left) {
+                precise_delay(dg, &sig, &snap, !snap.afk);
+                if snap.afk || trigger_held(&snap) {
                     os::click_down(is_left);
                     play_click(&audio, audio_cfg);
                 }
                 main_hold = (comp_down - dh - dg).max(2.0);
             }
-            precise_delay(main_hold, &sig, is_left, !snap.afk);
+            precise_delay(main_hold, &sig, &snap, !snap.afk);
         } else {
             if was_clicking {
                 os::click_up(is_left);
@@ -365,11 +375,15 @@ fn clicker_loop(
                 dbl_down = false;
             }
             if dbl && phys && !phys_was {
+                // this path doubles a real click, so the wait tracks the physical button rather
+                // than a remapped trigger
+                let mut phys_snap = snap.clone();
+                phys_snap.trigger_vk = 0;
                 // let the real press land, then release long enough for the game to register a
                 // distinct second click before re-pressing
-                precise_delay(rng.range(5, 9) as f64, &sig, is_left, true);
+                precise_delay(rng.range(5, 9) as f64, &sig, &phys_snap, true);
                 os::click_up(is_left);
-                precise_delay(rng.range(12, 20) as f64, &sig, is_left, true);
+                precise_delay(rng.range(12, 20) as f64, &sig, &phys_snap, true);
                 // only re-press if they're still holding, else we'd strand the button down
                 if os::physical_button_held(is_left) {
                     os::click_down(is_left);
@@ -416,7 +430,7 @@ fn jitter_loop(is_left: bool, sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConf
             && focus_ok
             && !gui_block
             && !suspend
-            && (snap.afk || os::physical_button_held(is_left));
+            && (snap.afk || trigger_held(&snap));
         if active {
             if let Some((dx, dy)) = jit.next(snap.jitter_intensity, &mut rng) {
                 os::jitter_move(dx, dy);
