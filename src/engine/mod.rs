@@ -4,7 +4,7 @@ pub mod timing;
 
 use crate::os;
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -22,6 +22,8 @@ pub struct EngineSignals {
     pub running: AtomicBool,
     /// taskbar-hide state. whoever flips it also does the os apply; this is just the shared truth.
     pub taskbar_hidden: AtomicBool,
+    /// bumped on every left attack so blockhit can react to the clicker's own hits
+    pub left_click_seq: AtomicU64,
     /// set while a rebind is armed: pauses the engine so the bound key doesn't also toggle or click
     pub capturing: AtomicBool,
 }
@@ -55,18 +57,33 @@ pub struct AudioConfig {
     pub separate: bool,
 }
 
+/// blockhit: after a left attack, tap right click so the sword blocks for a moment. delays are ms.
+#[derive(Clone, PartialEq)]
+pub struct BlockHitSnap {
+    pub enabled: bool,
+    pub min_delay: f32,
+    pub max_delay: f32,
+    pub min_hold: f32,
+    pub max_hold: f32,
+    pub chance: f32,
+    pub only_ingame: bool,
+    pub hotkey_vk: i32,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct EngineConfig {
     pub left: ClickerSnap,
     pub right: ClickerSnap,
     pub panic_vk: i32,
     pub taskbar_vk: i32,
+    pub blockhit: BlockHitSnap,
     pub audio: AudioConfig,
 }
 
 pub enum ToggleReq {
     Left,
     Right,
+    BlockHit,
 }
 
 pub struct EngineHandle {
@@ -95,6 +112,7 @@ impl EngineHandle {
             any_focused: AtomicBool::new(false),
             running: AtomicBool::new(true),
             taskbar_hidden: AtomicBool::new(false),
+            left_click_seq: AtomicU64::new(0),
             capturing: AtomicBool::new(false),
         });
         let config = Arc::new(Mutex::new(initial));
@@ -117,6 +135,11 @@ impl EngineHandle {
             let s = signals.clone();
             let c = config.clone();
             joins.push(thread::spawn(move || key_poll_loop(s, c, tx, ctx)));
+        }
+        {
+            let s = signals.clone();
+            let c = config.clone();
+            joins.push(thread::spawn(move || blockhit_loop(s, c)));
         }
 
         EngineHandle {
@@ -299,6 +322,9 @@ fn clicker_loop(
                 continue; // released mid-cycle; next loop's else emits the trailing up
             }
             os::click_down(is_left);
+            if is_left {
+                sig.left_click_seq.fetch_add(1, Ordering::Relaxed);
+            }
             play_click(&audio, audio_cfg);
             let mut main_hold = comp_down;
             if snap.double_click {
@@ -403,6 +429,88 @@ fn jitter_loop(is_left: bool, sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConf
     }
 }
 
+// blockhit: right after a left attack, tap right click so the sword blocks for a moment, then
+// release before the next hit. arsenic does this internally off the target's hurtTime; we can't read
+// game state from outside, so we time it from our own attacks instead. delays and the skip chance
+// are randomised so it isn't a fixed pattern after every single hit.
+fn blockhit_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
+    let mut rng = Rng::seeded(0xB10C);
+    let mut last_seq = 0u64;
+    let mut phys_was = true;
+    let mut blocking = false;
+    let mut release_at = Instant::now();
+    let mut press_at: Option<Instant> = None;
+
+    while sig.running.load(Ordering::Relaxed) {
+        let bh = { cfg.lock().unwrap().blockhit.clone() };
+        let focus_ok = if bh.only_ingame {
+            sig.mc_focused.load(Ordering::Relaxed)
+        } else {
+            sig.any_focused.load(Ordering::Relaxed)
+        };
+        let ok = bh.enabled
+            && !sig.panic.load(Ordering::Relaxed)
+            && !sig.capturing.load(Ordering::Relaxed)
+            && !os::foreground_is_self()
+            && focus_ok;
+
+        let now = Instant::now();
+        if blocking && (!ok || now >= release_at) {
+            os::click_up(false);
+            blocking = false;
+        }
+        if !ok {
+            // stay in sync while idle so re-enabling doesn't fire on a stale edge
+            press_at = None;
+            phys_was = os::physical_button_held(true);
+            last_seq = sig.left_click_seq.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+
+        // an attack is either one the clicker fired or, with it idle, a manual press
+        let seq = sig.left_click_seq.load(Ordering::Relaxed);
+        let phys = os::physical_button_held(true);
+        let attacked = seq != last_seq || (phys && !phys_was);
+        last_seq = seq;
+        phys_was = phys;
+
+        if attacked {
+            // always come out of the block for the hit itself, so a hold longer than the click
+            // period can't sit on top of the next attack. hold then acts as an upper bound.
+            if blocking {
+                os::click_up(false);
+                blocking = false;
+            }
+            if press_at.is_none()
+                && !os::physical_button_held(false) // don't fight a block they're already holding
+                && rng.unit() * 100.0 < bh.chance as f64
+            {
+                press_at =
+                    Some(now + Duration::from_secs_f64(pick(bh.min_delay, bh.max_delay, &mut rng)));
+            }
+        }
+        if let Some(t) = press_at {
+            if now >= t {
+                os::click_down(false);
+                blocking = true;
+                release_at = now + Duration::from_secs_f64(pick(bh.min_hold, bh.max_hold, &mut rng));
+                press_at = None;
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    if blocking {
+        os::click_up(false); // never leave the block stuck down
+    }
+}
+
+/// uniform pick between two ms bounds (either order), returned as seconds
+fn pick(a: f32, b: f32, rng: &mut Rng) -> f64 {
+    let (lo, hi) = (a.min(b) as f64, a.max(b) as f64);
+    (lo + rng.unit() * (hi - lo)) / 1000.0
+}
+
 fn play_click(audio: &Option<crate::audio::AudioHandle>, cfg: AudioConfig) {
     if let (Some(a), true) = (audio, cfg.enabled) {
         let speed = if cfg.pitch_var { pitch_jitter() } else { 1.0 };
@@ -432,6 +540,7 @@ fn key_poll_loop(
     let mut right_was = true;
     let mut panic_was = true;
     let mut taskbar_was = true;
+    let mut blockhit_was = true;
     let mut last_focus = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
@@ -444,6 +553,7 @@ fn key_poll_loop(
             right_was = true;
             panic_was = true;
             taskbar_was = true;
+            blockhit_was = true;
             sig.suspend_left.store(false, Ordering::Relaxed);
             sig.suspend_right.store(false, Ordering::Relaxed);
             os::set_capture(false, false);
@@ -481,6 +591,11 @@ fn key_poll_loop(
         edge(snap.right.hotkey_vk, &mut right_was, || {
             cfg.lock().unwrap().right.enabled ^= true;
             let _ = tx.send(ToggleReq::Right);
+            ctx.request_repaint();
+        });
+        edge(snap.blockhit.hotkey_vk, &mut blockhit_was, || {
+            cfg.lock().unwrap().blockhit.enabled ^= true;
+            let _ = tx.send(ToggleReq::BlockHit);
             ctx.request_repaint();
         });
         if snap.panic_vk != 0 {
