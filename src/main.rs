@@ -1110,9 +1110,37 @@ fn option_row(
     });
 }
 
+/// bind row for the three-across layout. the chip is laid out from the right first, so a long key
+/// name eats into the title's space instead of drawing on top of it.
+fn bind_row(
+    ui: &mut egui::Ui,
+    icon: char,
+    title: &str,
+    label: &str,
+    listening: bool,
+    accent: Color32,
+) -> bool {
+    let mut clicked = false;
+    row_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            icon_box(ui, icon, accent);
+            ui.add_space(4.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clicked = bind_chip(ui, label, listening, accent);
+                ui.add_space(4.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new(title).size(13.5).color(TXT));
+                });
+            });
+        });
+    });
+    clicked
+}
+
 /// keybind pill. shows "press a key…" while listening.
 fn bind_chip(ui: &mut egui::Ui, label: &str, listening: bool, accent: Color32) -> bool {
-    let txt = if listening { "Press a key\u{2026}" } else { label };
+    let txt = if listening { "Press\u{2026}" } else { label };
     let font = FontId::new(12.5, egui::FontFamily::Name("semibold".into()));
     let galley = ui.painter().layout_no_wrap(txt.to_string(), font.clone(), accent);
     let size = galley.size() + Vec2::new(24.0, 12.0);
@@ -1490,40 +1518,40 @@ impl CitronApp {
         three_col(
             ui,
             |ui| {
-                option_row(ui, ic::MOUSE, "Trigger", "", accent, |ui| {
-                    if bind_chip(
-                        ui,
-                        short_bind(trig_label),
-                        listening_for(rebind, is_left, BindSlot::Trigger),
-                        accent,
-                    ) {
-                        arm_trig = true;
-                    }
-                })
+                if bind_row(
+                    ui,
+                    ic::MOUSE,
+                    "Trigger",
+                    short_bind(trig_label),
+                    listening_for(rebind, is_left, BindSlot::Trigger),
+                    accent,
+                ) {
+                    arm_trig = true;
+                }
             },
             |ui| {
-                option_row(ui, ic::PAUSE, "Suspend", "", accent, |ui| {
-                    if bind_chip(
-                        ui,
-                        short_bind(ck.suspend.as_str()),
-                        listening_for(rebind, is_left, BindSlot::Suspend),
-                        accent,
-                    ) {
-                        arm_susp = true;
-                    }
-                })
+                if bind_row(
+                    ui,
+                    ic::PAUSE,
+                    "Suspend",
+                    short_bind(ck.suspend.as_str()),
+                    listening_for(rebind, is_left, BindSlot::Suspend),
+                    accent,
+                ) {
+                    arm_susp = true;
+                }
             },
             |ui| {
-                option_row(ui, ic::KEYBOARD, "Hotkey", "", accent, |ui| {
-                    if bind_chip(
-                        ui,
-                        short_bind(ck.hotkey.as_str()),
-                        listening_for(rebind, is_left, BindSlot::Hotkey),
-                        accent,
-                    ) {
-                        arm_hot = true;
-                    }
-                })
+                if bind_row(
+                    ui,
+                    ic::KEYBOARD,
+                    "Hotkey",
+                    short_bind(ck.hotkey.as_str()),
+                    listening_for(rebind, is_left, BindSlot::Hotkey),
+                    accent,
+                ) {
+                    arm_hot = true;
+                }
             },
         );
         ui.add_space(10.0);
