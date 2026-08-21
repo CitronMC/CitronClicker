@@ -54,7 +54,6 @@ mod ic {
     pub const CHART: char = '\u{e2a2}';
     pub const DISC: char = '\u{e494}';
     pub const SHIELD: char = '\u{e158}';
-    pub const SWORDS: char = '\u{e2b4}';
 }
 
 fn main() -> eframe::Result {
@@ -1133,6 +1132,17 @@ fn bind_chip(ui: &mut egui::Ui, label: &str, listening: bool, accent: Color32) -
     resp.clicked()
 }
 
+/// the bind rows sit three-across, so trim the long mouse names to keep the chip narrow
+fn short_bind(name: &str) -> &str {
+    match name.trim() {
+        "Left Click" => "Left",
+        "Right Click" => "Right",
+        "Middle Click" => "Middle",
+        "Caps Lock" => "Caps",
+        n => n,
+    }
+}
+
 fn listening_for(rb: Option<RebindTarget>, is_left: bool, slot: BindSlot) -> bool {
     matches!(rb, Some(RebindTarget::Clicker { is_left: l, slot: s }) if l == is_left && s == slot)
 }
@@ -1483,7 +1493,7 @@ impl CitronApp {
                 option_row(ui, ic::MOUSE, "Trigger", "", accent, |ui| {
                     if bind_chip(
                         ui,
-                        trig_label,
+                        short_bind(trig_label),
                         listening_for(rebind, is_left, BindSlot::Trigger),
                         accent,
                     ) {
@@ -1495,7 +1505,7 @@ impl CitronApp {
                 option_row(ui, ic::PAUSE, "Suspend", "", accent, |ui| {
                     if bind_chip(
                         ui,
-                        ck.suspend.as_str(),
+                        short_bind(ck.suspend.as_str()),
                         listening_for(rebind, is_left, BindSlot::Suspend),
                         accent,
                     ) {
@@ -1507,7 +1517,7 @@ impl CitronApp {
                 option_row(ui, ic::KEYBOARD, "Hotkey", "", accent, |ui| {
                     if bind_chip(
                         ui,
-                        ck.hotkey.as_str(),
+                        short_bind(ck.hotkey.as_str()),
                         listening_for(rebind, is_left, BindSlot::Hotkey),
                         accent,
                     ) {
@@ -1772,15 +1782,6 @@ impl CitronApp {
                     toggle(ui, &mut self.blockhit.only_ingame, accent);
                 })
             },
-        );
-        ui.add_space(10.0);
-        option_row(
-            ui,
-            ic::SWORDS,
-            "Needs a sword equipped",
-            "Blocking only works while holding one",
-            accent,
-            |_ui| {},
         );
         if arm {
             self.rebind = Some(RebindTarget::BlockHit);
