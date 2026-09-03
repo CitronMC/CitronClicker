@@ -123,9 +123,15 @@ fn log_event(what: &str) {
     ));
 }
 
-/// next to the exe first (easiest for someone to find and send), temp as a fallback
+/// in order of reliability. appdata first: a downloads folder can be covered by controlled folder
+/// access, which blocks the write silently, and that is exactly how you end up with no log at all.
 fn crash_log_paths() -> Vec<std::path::PathBuf> {
     let mut v = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(local).join("Citron v2");
+        let _ = std::fs::create_dir_all(&dir);
+        v.push(dir.join("citron-crash.log"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             v.push(dir.join("citron-crash.log"));
@@ -133,6 +139,64 @@ fn crash_log_paths() -> Vec<std::path::PathBuf> {
     }
     v.push(std::env::temp_dir().join("citron-crash.log"));
     v
+}
+
+/// marker meaning "a session is in progress". if it is still there next launch, the last run died
+/// without unwinding, which is what a crash inside native code looks like.
+fn running_flag() -> Option<std::path::PathBuf> {
+    crash_log_paths()
+        .into_iter()
+        .next()
+        .map(|p| p.with_file_name("citron-running.flag"))
+}
+
+fn set_running_flag(on: bool) {
+    if let Some(f) = running_flag() {
+        if on {
+            let _ = std::fs::write(&f, b"1");
+        } else {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+}
+
+/// say it on screen if the last run crashed. nobody should have to hunt for a log file, and a crash
+/// inside a driver leaves nothing else behind to go on.
+fn report_previous_crash() {
+    let Some(flag) = running_flag() else { return };
+    if !flag.exists() {
+        return;
+    }
+    let _ = std::fs::remove_file(&flag);
+    let found = crash_log_paths().into_iter().find(|p| p.exists());
+    let text = found
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    // last chunk only, sliced by chars so a byte offset can't split a codepoint
+    let tail: String = {
+        let c: Vec<char> = text.chars().collect();
+        c[c.len().saturating_sub(1500)..].iter().collect()
+    };
+    let lead = if tail.contains("panic") {
+        "Citron crashed on the last run."
+    } else {
+        "Citron closed last run without shutting down cleanly, and no panic was recorded. That usually means it crashed inside a graphics driver or a screen-recording overlay hook."
+    };
+    let where_ = found
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(none)".into());
+    let body = format!("{lead}
+
+Log: {where_}
+
+{tail}");
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Citron: previous run crashed")
+        .set_description(body)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
 #[cfg(test)]
@@ -156,6 +220,7 @@ mod crash_log_tests {
 
 fn main() -> eframe::Result {
     install_crash_log();
+    report_previous_crash();
     log_event("session start");
     // single instance only. if one's already running, focus it and bail
     if !os::acquire_single_instance() {
@@ -163,6 +228,7 @@ fn main() -> eframe::Result {
         os::focus_existing_window();
         return Ok(());
     }
+    set_running_flag(true);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([720.0, 800.0])
@@ -194,6 +260,7 @@ fn main() -> eframe::Result {
         Ok(()) => log_event("exit: window closed normally"),
         Err(e) => log_event(&format!("exit: eframe error: {e}")),
     }
+    set_running_flag(false);
     result
 }
 
@@ -888,6 +955,10 @@ impl CitronApp {
         } else if quit {
             self.engine.shutdown();
             self.tray_mgr = None;
+            // this bypasses run_native returning, so clear the marker here too or the next launch
+            // reports a crash that never happened
+            log_event("exit: quit from tray");
+            set_running_flag(false);
             std::process::exit(0);
         } else if esc || lost_focus {
             self.tray_menu = None;
