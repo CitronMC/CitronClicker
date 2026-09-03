@@ -91,16 +91,36 @@ backtrace:
             where_,
             std::backtrace::Backtrace::force_capture(),
         );
-        for path in crash_log_paths() {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                if f.write_all(text.as_bytes()).is_ok() {
-                    break;
-                }
-            }
-        }
+        append_log(&text);
         prev(info);
     }));
+}
+
+/// append a line to the log. also used for session markers: if a run logs a start with no matching
+/// exit and no panic, it died in native code (gpu driver, overlay hook), which no rust hook can see.
+fn append_log(text: &str) {
+    for path in crash_log_paths() {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            if f.write_all(text.as_bytes()).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
+fn log_event(what: &str) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    append_log(&format!(
+        "citron v{} [unix {}] {}
+",
+        env!("CARGO_PKG_VERSION"),
+        secs,
+        what
+    ));
 }
 
 /// next to the exe first (easiest for someone to find and send), temp as a fallback
@@ -136,8 +156,10 @@ mod crash_log_tests {
 
 fn main() -> eframe::Result {
     install_crash_log();
+    log_event("session start");
     // single instance only. if one's already running, focus it and bail
     if !os::acquire_single_instance() {
+        log_event("exit: another instance already running");
         os::focus_existing_window();
         return Ok(());
     }
@@ -158,7 +180,7 @@ fn main() -> eframe::Result {
         })),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Citron v2",
         options,
         Box::new(|cc| {
@@ -167,7 +189,12 @@ fn main() -> eframe::Result {
             egui_extras::install_image_loaders(&cc.egui_ctx); // svg loader for the about icons
             Ok(Box::new(CitronApp::new(cc)))
         }),
-    )
+    );
+    match &result {
+        Ok(()) => log_event("exit: window closed normally"),
+        Err(e) => log_event(&format!("exit: eframe error: {e}")),
+    }
+    result
 }
 
 fn load_icon() -> egui::IconData {
