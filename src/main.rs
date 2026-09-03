@@ -655,7 +655,7 @@ impl CitronApp {
             pitch_var: true,
             accent: Color32::from_rgb(216, 242, 74),
             start_system: false,
-            tray: true,
+            tray: false,
             autoupdate: true,
             histo,
             logo,
@@ -692,6 +692,12 @@ impl CitronApp {
         }
         // clear leftovers from a prior update, then maybe check for a newer release in the
         // background. it stages over this exe for the next launch.
+        // a tray icon that failed to build must not leave the setting on: the close button would
+        // hide the window with no icon left to bring it back
+        if app.tray_mgr.is_none() && app.tray {
+            app.tray = false;
+            log_event("tray unavailable, close-to-tray forced off");
+        }
         update::startup_cleanup();
         if app.autoupdate {
             update::spawn_check();
@@ -823,6 +829,7 @@ impl CitronApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.hidden = true;
+                log_event("hidden to tray (os close intercepted)");
             }
         }
         if self.autostart_applied != Some(self.start_system) {
@@ -1576,7 +1583,9 @@ impl CitronApp {
                             if to_tray {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                                 self.hidden = true;
+                                log_event("hidden to tray (close button)");
                             } else {
+                                log_event("exit: close button");
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
