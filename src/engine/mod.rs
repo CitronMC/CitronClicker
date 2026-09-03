@@ -162,6 +162,19 @@ impl EngineHandle {
     }
 }
 
+/// one thread panicking must not take the whole app down with it. a panic while the config lock is
+/// held poisons it, and unwrapping would then kill every later frame too, so recover the guard.
+pub fn lock_cfg(cfg: &Mutex<EngineConfig>) -> std::sync::MutexGuard<'_, EngineConfig> {
+    cfg.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// duration from milliseconds. from_secs_f64 panics on nan, negative and absurd values, and these
+/// come from config and arithmetic, so clamp instead of trusting them.
+fn dur_ms(ms: f64) -> Duration {
+    let ms = if ms.is_finite() { ms.clamp(0.0, 10_000.0) } else { 0.0 };
+    Duration::from_secs_f64(ms / 1000.0)
+}
+
 /// map a ui key-name to a windows vk code (0 = none)
 pub fn vk_from_name(name: &str) -> i32 {
     let n = name.trim();
@@ -247,7 +260,7 @@ fn precise_delay(ms: f64, sig: &EngineSignals, snap: &ClickerSnap, require_hold:
         return;
     }
     let start = Instant::now();
-    let target = Duration::from_secs_f64(ms / 1000.0);
+    let target = dur_ms(ms);
     loop {
         if !sig.running.load(Ordering::Relaxed) || (require_hold && !trigger_held(snap)) {
             break;
@@ -279,7 +292,7 @@ fn clicker_loop(
 
     while sig.running.load(Ordering::Relaxed) {
         let (snap, audio_cfg) = {
-            let c = cfg.lock().unwrap();
+            let c = lock_cfg(&cfg);
             (
                 if is_left { c.left.clone() } else { c.right.clone() },
                 c.audio,
@@ -408,7 +421,7 @@ fn jitter_loop(is_left: bool, sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConf
     let mut jit = SmoothJitter::new();
     while sig.running.load(Ordering::Relaxed) {
         let snap = {
-            let c = cfg.lock().unwrap();
+            let c = lock_cfg(&cfg);
             if is_left { c.left.clone() } else { c.right.clone() }
         };
         let suspend = if is_left {
@@ -456,7 +469,7 @@ fn blockhit_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
     let mut press_at: Option<Instant> = None;
 
     while sig.running.load(Ordering::Relaxed) {
-        let bh = { cfg.lock().unwrap().blockhit.clone() };
+        let bh = { lock_cfg(&cfg).blockhit.clone() };
         let focus_ok = if bh.only_ingame {
             sig.mc_focused.load(Ordering::Relaxed)
         } else {
@@ -501,14 +514,14 @@ fn blockhit_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
                 && rng.unit() * 100.0 < bh.chance as f64
             {
                 press_at =
-                    Some(now + Duration::from_secs_f64(pick(bh.min_delay, bh.max_delay, &mut rng)));
+                    Some(now + dur_ms(pick(bh.min_delay, bh.max_delay, &mut rng)));
             }
         }
         if let Some(t) = press_at {
             if now >= t {
                 os::click_down(false);
                 blocking = true;
-                release_at = now + Duration::from_secs_f64(pick(bh.min_hold, bh.max_hold, &mut rng));
+                release_at = now + dur_ms(pick(bh.min_hold, bh.max_hold, &mut rng));
                 press_at = None;
             }
         }
@@ -519,10 +532,10 @@ fn blockhit_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
     }
 }
 
-/// uniform pick between two ms bounds (either order), returned as seconds
+/// uniform pick between two ms bounds, in either order
 fn pick(a: f32, b: f32, rng: &mut Rng) -> f64 {
     let (lo, hi) = (a.min(b) as f64, a.max(b) as f64);
-    (lo + rng.unit() * (hi - lo)) / 1000.0
+    lo + rng.unit() * (hi - lo)
 }
 
 fn play_click(audio: &Option<crate::audio::AudioHandle>, cfg: AudioConfig) {
@@ -575,7 +588,7 @@ fn key_poll_loop(
             continue;
         }
 
-        let snap = { cfg.lock().unwrap().clone() };
+        let snap = { lock_cfg(&cfg).clone() };
 
         sig.suspend_left.store(
             snap.left.suspend_vk != 0 && os::key_held(snap.left.suspend_vk),
@@ -598,17 +611,17 @@ fn key_poll_loop(
         // frame: citron is usually occluded behind the game where request_repaint may not paint, so
         // a toggle-off sometimes didn't take. the ToggleReq just syncs the ui widget.
         edge(snap.left.hotkey_vk, &mut left_was, || {
-            cfg.lock().unwrap().left.enabled ^= true;
+            lock_cfg(&cfg).left.enabled ^= true;
             let _ = tx.send(ToggleReq::Left);
             ctx.request_repaint();
         });
         edge(snap.right.hotkey_vk, &mut right_was, || {
-            cfg.lock().unwrap().right.enabled ^= true;
+            lock_cfg(&cfg).right.enabled ^= true;
             let _ = tx.send(ToggleReq::Right);
             ctx.request_repaint();
         });
         edge(snap.blockhit.hotkey_vk, &mut blockhit_was, || {
-            cfg.lock().unwrap().blockhit.enabled ^= true;
+            lock_cfg(&cfg).blockhit.enabled ^= true;
             let _ = tx.send(ToggleReq::BlockHit);
             ctx.request_repaint();
         });

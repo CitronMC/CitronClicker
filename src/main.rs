@@ -56,7 +56,86 @@ mod ic {
     pub const SHIELD: char = '\u{e158}';
 }
 
+/// panics are invisible in a windows-subsystem build: there's no console, so a crash just makes the
+/// window vanish with nothing to report. write them to a file next to the exe instead.
+fn install_crash_log() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(no message)".into());
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let where_ = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown".into());
+        let text = format!(
+            "
+=== citron v{} panic (unix {}) ===
+thread: {}
+message: {}
+at: {}
+backtrace:
+{}
+",
+            env!("CARGO_PKG_VERSION"),
+            secs,
+            std::thread::current().name().unwrap_or("unnamed"),
+            msg,
+            where_,
+            std::backtrace::Backtrace::force_capture(),
+        );
+        for path in crash_log_paths() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                if f.write_all(text.as_bytes()).is_ok() {
+                    break;
+                }
+            }
+        }
+        prev(info);
+    }));
+}
+
+/// next to the exe first (easiest for someone to find and send), temp as a fallback
+fn crash_log_paths() -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            v.push(dir.join("citron-crash.log"));
+        }
+    }
+    v.push(std::env::temp_dir().join("citron-crash.log"));
+    v
+}
+
+#[cfg(test)]
+mod crash_log_tests {
+    /// a diagnostic that silently fails to write is worse than none, so prove it lands on disk
+    #[test]
+    fn panic_is_written_to_a_log() {
+        for p in super::crash_log_paths() {
+            let _ = std::fs::remove_file(p);
+        }
+        super::install_crash_log();
+        let _ = std::panic::catch_unwind(|| panic!("citron marker panic"));
+        let found = super::crash_log_paths().iter().any(|p| {
+            std::fs::read_to_string(p)
+                .map(|s| s.contains("citron marker panic") && s.contains("main.rs:"))
+                .unwrap_or(false)
+        });
+        assert!(found, "crash log was not written");
+    }
+}
+
 fn main() -> eframe::Result {
+    install_crash_log();
     // single instance only. if one's already running, focus it and bail
     if !os::acquire_single_instance() {
         os::focus_existing_window();
@@ -620,7 +699,7 @@ impl CitronApp {
         }
         let ec = self.to_engine_config();
         if self.last_pushed.as_ref() != Some(&ec) {
-            *self.engine.config.lock().unwrap() = ec.clone();
+            *engine::lock_cfg(&self.engine.config) = ec.clone();
             self.last_pushed = Some(ec);
         }
     }
