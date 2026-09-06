@@ -693,6 +693,11 @@ impl CitronApp {
         // background. it stages over this exe for the next launch.
         // a tray icon that failed to build must not leave the setting on: the close button would
         // hide the window with no icon left to bring it back
+        log_event(&format!(
+            "tray icon {} / close-to-tray {}",
+            if app.tray_mgr.is_some() { "ok" } else { "FAILED" },
+            app.tray
+        ));
         if app.tray_mgr.is_none() && app.tray {
             app.tray = false;
             log_event("tray unavailable, close-to-tray forced off");
@@ -814,6 +819,9 @@ impl CitronApp {
     }
 
     fn sync_system(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            log_event("os close requested (wm_close: alt+f4, taskbar, or another process)");
+        }
         // intercept os-level closes (alt+f4, taskbar close) while close-to-tray is on: cancel and
         // hide instead. `quitting` lets the tray's quit menu force a real exit through here.
         if !self.quitting

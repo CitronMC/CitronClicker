@@ -73,6 +73,9 @@ fn check_and_stage() -> Option<()> {
         let _ = std::fs::remove_file(&new_path);
         return None;
     }
+    // renaming a running exe is legal on windows, but it lands seconds after launch, so log it to
+    // rule it out of any "closed itself shortly after opening" report
+    crate::log_event(&format!("update: staged {} for next launch", release.tag_name));
     Some(())
 }
 
