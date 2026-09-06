@@ -160,12 +160,15 @@ fn set_running_flag(on: bool) {
     }
 }
 
-/// say it on screen if the last run crashed. nobody should have to hunt for a log file, and a crash
-/// inside a driver leaves nothing else behind to go on.
-fn report_previous_crash() {
-    let Some(flag) = running_flag() else { return };
+/// captured before this run sets its own marker. a native dialog here ran before the window even
+/// existed, and if it failed it took the process with it before a single line was logged, so this
+/// only reads state and lets the ui show it.
+static PREV_CRASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn take_previous_crash() -> Option<String> {
+    let flag = running_flag()?;
     if !flag.exists() {
-        return;
+        return None;
     }
     let _ = std::fs::remove_file(&flag);
     let found = crash_log_paths().into_iter().find(|p| p.exists());
@@ -173,30 +176,24 @@ fn report_previous_crash() {
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    // last chunk only, sliced by chars so a byte offset can't split a codepoint
+    // sliced by chars so a byte offset can't split a codepoint
     let tail: String = {
         let c: Vec<char> = text.chars().collect();
-        c[c.len().saturating_sub(1500)..].iter().collect()
+        c[c.len().saturating_sub(700)..].iter().collect()
     };
-    let lead = if tail.contains("panic") {
+    let lead = if text.contains("panic") {
         "Citron crashed on the last run."
     } else {
-        "Citron closed last run without shutting down cleanly, and no panic was recorded. That usually means it crashed inside a graphics driver or a screen-recording overlay hook."
+        "Citron closed last run without shutting down cleanly, and recorded no panic. That usually points at a graphics driver or a screen recording overlay."
     };
     let where_ = found
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(none)".into());
-    let body = format!("{lead}
+    Some(format!("{lead}
 
 Log: {where_}
 
-{tail}");
-    rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Warning)
-        .set_title("Citron: previous run crashed")
-        .set_description(body)
-        .set_buttons(rfd::MessageButtons::Ok)
-        .show();
+{tail}"))
 }
 
 #[cfg(test)]
@@ -220,8 +217,8 @@ mod crash_log_tests {
 
 fn main() -> eframe::Result {
     install_crash_log();
-    report_previous_crash();
     log_event("session start");
+    let _ = PREV_CRASH.set(take_previous_crash());
     // single instance only. if one's already running, focus it and bail
     if !os::acquire_single_instance() {
         log_event("exit: another instance already running");
@@ -535,6 +532,7 @@ struct CitronApp {
     screen_hide: bool,
     taskbar_key: String,
     blockhit: BlockHit,
+    crash_note: Option<String>,
     screen_applied: Option<bool>,
 }
 
@@ -683,6 +681,7 @@ impl CitronApp {
             screen_hide: false,
             taskbar_key: "Insert".into(),
             blockhit: BlockHit::default(),
+            crash_note: PREV_CRASH.get().cloned().flatten(),
             screen_applied: None,
         };
         if let Some(storage) = cc.storage {
@@ -1515,12 +1514,15 @@ impl eframe::App for CitronApp {
             .show_inside(ui, |ui| self.tab_bar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(BG).inner_margin(Margin::same(18)))
-            .show_inside(ui, |ui| match self.tab {
-                Tab::Left => self.clicker_tab(ui, true),
-                Tab::Right => self.clicker_tab(ui, false),
-                Tab::BlockHit => self.blockhit_tab(ui),
-                Tab::Sounds => self.sounds_tab(ui),
-                Tab::Settings => self.settings_tab(ui),
+            .show_inside(ui, |ui| {
+                self.crash_banner(ui);
+                match self.tab {
+                    Tab::Left => self.clicker_tab(ui, true),
+                    Tab::Right => self.clicker_tab(ui, false),
+                    Tab::BlockHit => self.blockhit_tab(ui),
+                    Tab::Sounds => self.sounds_tab(ui),
+                    Tab::Settings => self.settings_tab(ui),
+                }
             });
 
         self.humanize_modal(&ctx);
@@ -1907,6 +1909,31 @@ impl CitronApp {
                 a.preview();
             }
         }
+    }
+
+    /// shown in-app rather than in a native dialog: it has to be impossible to miss and impossible
+    /// to crash on.
+    fn crash_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(note) = self.crash_note.clone() else {
+            return;
+        };
+        let accent = self.accent;
+        let mut dismiss = false;
+        card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(cap("LAST RUN DID NOT EXIT CLEANLY", accent));
+            ui.add_space(4.0);
+            ui.label(RichText::new(note.as_str()).size(10.5).color(MUT));
+            ui.add_space(8.0);
+            if modal_btn(ui, "Copy details and dismiss", accent, true) {
+                ui.ctx().copy_text(note.clone());
+                dismiss = true;
+            }
+        });
+        if dismiss {
+            self.crash_note = None;
+        }
+        ui.add_space(12.0);
     }
 
     fn blockhit_tab(&mut self, ui: &mut egui::Ui) {
