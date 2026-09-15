@@ -54,6 +54,7 @@ mod ic {
     pub const CHART: char = '\u{e2a2}';
     pub const DISC: char = '\u{e494}';
     pub const SHIELD: char = '\u{e158}';
+    pub const PRIME: char = '\u{e120}';
 }
 
 /// panics are invisible in a windows-subsystem build: there's no console, so a crash just makes the
@@ -194,6 +195,24 @@ fn take_previous_crash() -> Option<String> {
 Log: {where_}
 
 {tail}"))
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn primary_clicks_cannot_drive_toggles_or_panic() {
+        assert!(is_primary_click("Left Click"));
+        assert!(is_primary_click(" right click "));
+        assert!(!is_primary_click("Mouse 4"));
+        assert!(!is_primary_click("Middle Click"));
+        assert!(binds_action(RebindTarget::Panic));
+        assert!(binds_action(RebindTarget::Taskbar));
+        assert!(binds_action(RebindTarget::Clicker { is_left: true, slot: BindSlot::Hotkey }));
+        assert!(!binds_action(RebindTarget::Clicker { is_left: false, slot: BindSlot::Trigger }));
+        assert!(!binds_action(RebindTarget::Clicker { is_left: true, slot: BindSlot::Suspend }));
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +455,9 @@ struct Clicker {
     /// button to hold instead of this clicker's own. empty = default.
     #[serde(default)]
     trigger: String,
+    /// right clicker only: hold right and double-click left to toggle it
+    #[serde(default)]
+    priming: bool,
 }
 
 /// blockhit settings: tap right click just after a hit so the sword blocks between attacks
@@ -560,6 +582,7 @@ fn snap_of(ck: &Clicker, is_left: bool) -> ClickerSnap {
         afk: ck.afk,
         double_click: ck.double_click,
         trigger_vk: trigger_vk_of(&ck.trigger),
+        priming: ck.priming,
         suspend_vk: engine::vk_from_name(&ck.suspend),
         hotkey_vk: engine::vk_from_name(&ck.hotkey),
         is_left,
@@ -595,6 +618,7 @@ impl CitronApp {
             afk: false,
             double_click: false,
             trigger: "Default".into(),
+            priming: false,
         };
         let right = Clicker {
             enabled: false,
@@ -611,6 +635,7 @@ impl CitronApp {
             afk: false,
             double_click: false,
             trigger: "Default".into(),
+            priming: false,
         };
         let audio = audio::AudioHandle::spawn();
         let engine = EngineHandle::start(
@@ -731,6 +756,35 @@ impl CitronApp {
         }
     }
 
+    /// heal configs saved before binds were guarded. a panic key on left click quits on the first
+    /// click, so settings can't be reached to undo it, and reinstalling keeps the config.
+    fn fix_primary_click_binds(&mut self) {
+        let mut fixed = Vec::new();
+        if is_primary_click(&self.panic_key) {
+            self.panic_key = default_panic_key();
+            fixed.push("panic key");
+        }
+        if is_primary_click(&self.taskbar_key) {
+            self.taskbar_key = default_taskbar_key();
+            fixed.push("taskbar key");
+        }
+        if is_primary_click(&self.left.hotkey) {
+            self.left.hotkey = "None".into();
+            fixed.push("left hotkey");
+        }
+        if is_primary_click(&self.right.hotkey) {
+            self.right.hotkey = "None".into();
+            fixed.push("right hotkey");
+        }
+        if is_primary_click(&self.blockhit.hotkey) {
+            self.blockhit.hotkey = "None".into();
+            fixed.push("blockhit hotkey");
+        }
+        if !fixed.is_empty() {
+            log_event(&format!("reset {} (was bound to a left/right click)", fixed.join(", ")));
+        }
+    }
+
     fn apply(&mut self, c: Config) {
         self.left = c.left;
         self.right = c.right;
@@ -749,6 +803,7 @@ impl CitronApp {
         self.taskbar_key = c.taskbar_key;
         self.blockhit = c.blockhit;
         self.custom_wav = c.custom_wav;
+        self.fix_primary_click_binds();
         self.last_pack = self.pack;
         // reload a saved custom sound, fall back to default if it's gone/bad
         if self.pack == Pack::Custom {
@@ -820,7 +875,8 @@ impl CitronApp {
 
     fn sync_system(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
-            log_event("os close requested (wm_close: alt+f4, taskbar, or another process)");
+            // our own close (x button, panic key) lands here too; those log their own line first
+            log_event("close requested");
         }
         // intercept os-level closes (alt+f4, taskbar close) while close-to-tray is on: cancel and
         // hide instead. `quitting` lets the tray's quit menu force a real exit through here.
@@ -1362,6 +1418,20 @@ fn short_bind(name: &str) -> &str {
     }
 }
 
+/// left/right click. fine for a trigger or suspend, never for a toggle or the panic key
+fn is_primary_click(name: &str) -> bool {
+    let n = name.trim();
+    n.eq_ignore_ascii_case("left click") || n.eq_ignore_ascii_case("right click")
+}
+
+/// binds that fire an action on press, where a primary click would fire it on every click
+fn binds_action(target: RebindTarget) -> bool {
+    match target {
+        RebindTarget::Clicker { slot, .. } => slot == BindSlot::Hotkey,
+        RebindTarget::Panic | RebindTarget::Taskbar | RebindTarget::BlockHit => true,
+    }
+}
+
 fn listening_for(rb: Option<RebindTarget>, is_left: bool, slot: BindSlot) -> bool {
     matches!(rb, Some(RebindTarget::Clicker { is_left: l, slot: s }) if l == is_left && s == slot)
 }
@@ -1394,6 +1464,38 @@ fn button_name(b: egui::PointerButton) -> &'static str {
         Extra1 => "Mouse 4",
         Extra2 => "Mouse 5",
     }
+}
+
+/// toggle cell for three-across rows. the toggle is placed first so the text can only shrink,
+/// never run underneath it.
+fn toggle_cell(
+    ui: &mut egui::Ui,
+    icon: char,
+    title: &str,
+    sub: &str,
+    hover: &str,
+    value: &mut bool,
+    accent: Color32,
+) {
+    row_frame()
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                icon_box(ui, icon, accent);
+                ui.add_space(4.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    toggle(ui, value, accent);
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.add_space(1.0);
+                        ui.label(RichText::new(title).size(13.5).color(TXT));
+                        ui.label(RichText::new(sub).size(11.0).color(MUT));
+                    });
+                });
+            });
+        })
+        .response
+        .on_hover_text(hover);
 }
 
 fn three_col(
@@ -1494,18 +1596,23 @@ impl eframe::App for CitronApp {
                 }
             }
             if let Some(name) = captured {
-                match target {
-                    RebindTarget::Clicker { is_left, slot } => {
-                        let ck = if is_left { &mut self.left } else { &mut self.right };
-                        match slot {
-                            BindSlot::Suspend => ck.suspend = name,
-                            BindSlot::Hotkey => ck.hotkey = name,
-                            BindSlot::Trigger => ck.trigger = name,
+                // a left/right click can't drive a toggle or the panic key: it would fire on every
+                // click, and a panic key on left click quits on the next click, so settings could
+                // never be reached again to undo it. a click like that cancels the rebind instead.
+                if !(is_primary_click(&name) && binds_action(target)) {
+                    match target {
+                        RebindTarget::Clicker { is_left, slot } => {
+                            let ck = if is_left { &mut self.left } else { &mut self.right };
+                            match slot {
+                                BindSlot::Suspend => ck.suspend = name,
+                                BindSlot::Hotkey => ck.hotkey = name,
+                                BindSlot::Trigger => ck.trigger = name,
+                            }
                         }
+                        RebindTarget::Panic => self.panic_key = name,
+                        RebindTarget::Taskbar => self.taskbar_key = name,
+                        RebindTarget::BlockHit => self.blockhit.hotkey = name,
                     }
-                    RebindTarget::Panic => self.panic_key = name,
-                    RebindTarget::Taskbar => self.taskbar_key = name,
-                    RebindTarget::BlockHit => self.blockhit.hotkey = name,
                 }
                 self.rebind = None;
             }
@@ -1794,19 +1901,62 @@ impl CitronApp {
             },
         );
         ui.add_space(10.0);
-        two_col(
-            ui,
-            |ui| {
-                option_row(ui, ic::PLAY, "AFK mode", "Click without holding", accent, |ui| {
-                    toggle(ui, &mut ck.afk, accent);
-                })
-            },
-            |ui| {
-                option_row(ui, ic::MOUSE, "Double click", "Two clicks per press", accent, |ui| {
-                    toggle(ui, &mut ck.double_click, accent);
-                })
-            },
-        );
+        if is_left {
+            two_col(
+                ui,
+                |ui| {
+                    option_row(ui, ic::PLAY, "AFK mode", "Click without holding", accent, |ui| {
+                        toggle(ui, &mut ck.afk, accent);
+                    })
+                },
+                |ui| {
+                    option_row(ui, ic::MOUSE, "Double click", "Two clicks per press", accent, |ui| {
+                        toggle(ui, &mut ck.double_click, accent);
+                    })
+                },
+            );
+        } else {
+            // the right clicker also gets priming, so this row goes three across rather than
+            // adding a row of height
+            three_col(
+                ui,
+                |ui| {
+                    toggle_cell(
+                        ui,
+                        ic::PLAY,
+                        "AFK mode",
+                        "No hold",
+                        "Click without holding the button",
+                        &mut ck.afk,
+                        accent,
+                    )
+                },
+                |ui| {
+                    toggle_cell(
+                        ui,
+                        ic::MOUSE,
+                        "Double click",
+                        "2 per press",
+                        "Each press registers as two clicks",
+                        &mut ck.double_click,
+                        accent,
+                    )
+                },
+                |ui| {
+                    toggle_cell(
+                        ui,
+                        ic::PRIME,
+                        "Priming",
+                        "Hold R, 2x L",
+                        "Hold right click and double-click left to turn the right clicker on or off. \
+                         The hotkey still works too. Manual blockhitting (holding right while \
+                         clicking left) can set it off.",
+                        &mut ck.priming,
+                        accent,
+                    )
+                },
+            );
+        }
 
         if warn {
             self.humanize_warn = Some(is_left);

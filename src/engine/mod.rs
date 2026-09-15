@@ -44,6 +44,8 @@ pub struct ClickerSnap {
     pub afk: bool,
     /// double-click: fire a quick second click a few ms after each one (each press reads as two)
     pub double_click: bool,
+    /// priming (right clicker): hold right and double-click left to arm or disarm it
+    pub priming: bool,
     /// button/key that has to be held to click. 0 = this clicker's own mouse button.
     pub trigger_vk: i32,
     pub suspend_vk: i32,
@@ -557,6 +559,34 @@ fn pitch_jitter() -> f32 {
     1.0 + ((n % 1000) as f32 / 1000.0 - 0.5) * 0.12
 }
 
+/// the two left presses of a priming gesture have to land this close together
+const PRIME_WINDOW: Duration = Duration::from_millis(400);
+
+/// double-click detector for priming. two presses inside PRIME_WINDOW fire once, and the pair is
+/// consumed, so a third press starts a new double instead of toggling straight back.
+struct PrimeGesture {
+    first: Option<Instant>,
+}
+
+impl PrimeGesture {
+    fn reset(&mut self) {
+        self.first = None;
+    }
+
+    fn press(&mut self, now: Instant) -> bool {
+        match self.first {
+            Some(t) if now.duration_since(t) <= PRIME_WINDOW => {
+                self.first = None;
+                true
+            }
+            _ => {
+                self.first = Some(now);
+                false
+            }
+        }
+    }
+}
+
 fn key_poll_loop(
     sig: Arc<EngineSignals>,
     cfg: Arc<Mutex<EngineConfig>>,
@@ -568,6 +598,8 @@ fn key_poll_loop(
     let mut panic_was = true;
     let mut taskbar_was = true;
     let mut blockhit_was = true;
+    let mut prime_lmb_was = true; // physical left, for press edges
+    let mut prime = PrimeGesture { first: None };
     let mut last_focus = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
@@ -581,6 +613,8 @@ fn key_poll_loop(
             panic_was = true;
             taskbar_was = true;
             blockhit_was = true;
+            prime_lmb_was = true;
+            prime.reset();
             sig.suspend_left.store(false, Ordering::Relaxed);
             sig.suspend_right.store(false, Ordering::Relaxed);
             os::set_capture(false, false);
@@ -625,10 +659,37 @@ fn key_poll_loop(
             let _ = tx.send(ToggleReq::BlockHit);
             ctx.request_repaint();
         });
+
+        // priming: hold right and double-click left to arm or disarm the right clicker, as an
+        // alternative to its hotkey. edges come from the physical hook state, so our own injected
+        // clicks never count toward the double.
+        let lmb = os::physical_button_held(true);
+        let lmb_edge = lmb && !prime_lmb_was;
+        prime_lmb_was = lmb;
+        let right_focus = if snap.right.only_ingame {
+            sig.mc_focused.load(Ordering::Relaxed)
+        } else {
+            sig.any_focused.load(Ordering::Relaxed)
+        };
+        if snap.right.priming
+            && !sig.panic.load(Ordering::Relaxed)
+            && right_focus
+            && !os::foreground_is_self()
+            && os::physical_button_held(false)
+        {
+            if lmb_edge && prime.press(Instant::now()) {
+                lock_cfg(&cfg).right.enabled ^= true;
+                let _ = tx.send(ToggleReq::Right);
+                ctx.request_repaint();
+            }
+        } else {
+            prime.reset();
+        }
         if snap.panic_vk != 0 {
             let p = os::key_held(snap.panic_vk);
             if p && !panic_was {
                 sig.panic.store(true, Ordering::Relaxed);
+                crate::log_event("panic key pressed, quitting");
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close); // panic = quit
                 ctx.request_repaint();
             }
@@ -674,4 +735,30 @@ fn edge(vk: i32, was: &mut bool, on_press: impl FnOnce()) {
         on_press();
     }
     *was = p;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priming_needs_two_presses_inside_the_window() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut g = PrimeGesture { first: None };
+        assert!(!g.press(t0));
+        assert!(g.press(t0 + ms(200)));
+        // the pair is consumed, so the next press starts over instead of toggling back
+        assert!(!g.press(t0 + ms(300)));
+
+        let mut g = PrimeGesture { first: None };
+        assert!(!g.press(t0));
+        assert!(!g.press(t0 + ms(600)), "too slow to count as a double");
+        assert!(g.press(t0 + ms(700)), "the late press becomes the new first");
+
+        let mut g = PrimeGesture { first: None };
+        assert!(!g.press(t0));
+        g.reset();
+        assert!(!g.press(t0 + ms(100)), "letting go of right in between cancels the first press");
+    }
 }
