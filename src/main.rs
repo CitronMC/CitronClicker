@@ -108,65 +108,6 @@ fn crash_log_paths() -> Vec<std::path::PathBuf> {
     v
 }
 
-/// marker meaning "a session is in progress". if it is still there next launch, the last run died
-/// without unwinding, which is what a crash inside native code looks like.
-fn running_flag() -> Option<std::path::PathBuf> {
-    crash_log_paths()
-        .into_iter()
-        .next()
-        .map(|p| p.with_file_name("citron-running.flag"))
-}
-
-fn set_running_flag(on: bool) {
-    if let Some(f) = running_flag() {
-        if on {
-            let _ = std::fs::write(&f, b"1");
-        } else {
-            let _ = std::fs::remove_file(&f);
-        }
-    }
-}
-
-/// captured before this run sets its own marker. a native dialog here ran before the window even
-/// existed, and if it failed it took the process with it before a single line was logged, so this
-/// only reads state and lets the ui show it.
-static PREV_CRASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-
-fn take_previous_crash() -> Option<String> {
-    let flag = running_flag()?;
-    if !flag.exists() {
-        return None;
-    }
-    let _ = std::fs::remove_file(&flag);
-    let found = crash_log_paths().into_iter().find(|p| p.exists());
-    let all = found
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default();
-    // only the previous run counts: this run has already logged its own start, so that run sits
-    // between the last two start markers. an old panic further up must not colour this report.
-    let starts: Vec<usize> = all.match_indices("] session start").map(|(i, _)| i).collect();
-    let text = match starts.len() {
-        0 => all.as_str(),
-        1 => &all[..starts[0]],
-        n => &all[starts[n - 2]..starts[n - 1]],
-    };
-    // sliced by chars so a byte offset can't split a codepoint
-    let tail: String = {
-        let c: Vec<char> = text.chars().collect();
-        c[c.len().saturating_sub(700)..].iter().collect()
-    };
-    let lead = if text.contains("panic (unix") {
-        "Citron crashed on the last run."
-    } else {
-        "Citron closed last run without shutting down cleanly, and recorded no panic. That usually points at a graphics driver or a screen recording overlay."
-    };
-    let where_ = found
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(none)".into());
-    Some(format!("{lead}\n\nLog: {where_}\n\n{tail}"))
-}
-
 #[cfg(test)]
 mod bind_tests {
     use super::*;
@@ -206,9 +147,9 @@ mod crash_log_tests {
     }
 }
 
-/// `--preview`: a throwaway run for screenshots and testing. it ignores the single-instance lock,
-/// never saves the config, and writes no session markers, so it can't disturb a real session that's
-/// open at the same time.
+/// `--preview`: a throwaway run for screenshots and testing. it ignores the single-instance lock
+/// and never saves the config or logs, so it can't disturb a real session that's open at the same
+/// time.
 static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn preview() -> bool {
@@ -220,7 +161,6 @@ fn main() -> eframe::Result {
     PREVIEW.store(std::env::args().any(|a| a == "--preview"), Ordering::Relaxed);
     log_event("session start");
     if !preview() {
-        let _ = PREV_CRASH.set(take_previous_crash());
         // single instance only. if one's already running, focus it and bail. after "restart to
         // update" the old instance is still shutting down for a moment, so that launch waits for
         // the lock instead of giving up at once.
@@ -238,7 +178,6 @@ fn main() -> eframe::Result {
             os::focus_existing_window();
             return Ok(());
         }
-        set_running_flag(true);
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -271,9 +210,6 @@ fn main() -> eframe::Result {
     match &result {
         Ok(()) => log_event("exit: window closed normally"),
         Err(e) => log_event(&format!("exit: eframe error: {e}")),
-    }
-    if !preview() {
-        set_running_flag(false);
     }
     result
 }
@@ -545,7 +481,6 @@ struct CitronApp {
     bg_failed: Option<std::path::PathBuf>,
     bg_input: String,
     bg_note: Option<String>,
-    crash_note: Option<String>,
     screen_applied: Option<bool>,
 }
 
@@ -684,7 +619,6 @@ impl CitronApp {
             bg_failed: None,
             bg_input: String::new(),
             bg_note: None,
-            crash_note: PREV_CRASH.get().cloned().flatten(),
             screen_applied: None,
         };
         if let Some(storage) = cc.storage {
@@ -1080,10 +1014,7 @@ impl CitronApp {
         } else if quit {
             self.engine.shutdown();
             self.tray_mgr = None;
-            // this bypasses run_native returning, so clear the marker here too or the next launch
-            // reports a crash that never happened
             log_event("exit: quit from tray");
-            set_running_flag(false);
             std::process::exit(0);
         } else if esc || lost_focus {
             self.tray_menu = None;
@@ -1307,7 +1238,6 @@ impl eframe::App for CitronApp {
                 bottom: 16,
             }))
             .show_inside(ui, |ui| {
-                self.crash_banner(ui);
                 match self.tab {
                     Tab::Clicker => self.clicker_screen(ui),
                     Tab::Macros => self.macros_screen(ui),

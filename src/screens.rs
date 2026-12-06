@@ -1205,38 +1205,6 @@ impl CitronApp {
 
     // ------------------------------------------------------------------------- overlays, notes
 
-    /// shown in-app rather than in a native dialog: it has to be impossible to miss and impossible
-    /// to crash on.
-    pub(crate) fn crash_banner(&mut self, ui: &mut Ui) {
-        let Some(note) = self.crash_note.clone() else {
-            return;
-        };
-        let mut copy = false;
-        let mut dismiss = false;
-        ui::card(ui, Vec2::new(20.0, 14.0), |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.5, AMBER);
-                ui.label(RichText::new("The last run didn't close cleanly").font(ui::title_sb(15.0)).color(TEXT));
-            });
-            egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
-                ui.label(RichText::new(note.as_str()).font(ui::mono(10.5)).color(SUB));
-            });
-            ui.horizontal(|ui| {
-                copy = ui::button(ui, "Copy details", true, AMBER).clicked();
-                dismiss = ui::text_btn(ui, "Dismiss").clicked();
-            });
-        });
-        if copy {
-            ui.ctx().copy_text(note);
-            self.crash_note = None;
-        } else if dismiss {
-            self.crash_note = None;
-        }
-        ui.add_space(12.0);
-    }
-
     pub(crate) fn humanize_modal(&mut self, ctx: &egui::Context) {
         let Some(is_left) = self.humanize_warn else { return };
         let accent = self.accent;
