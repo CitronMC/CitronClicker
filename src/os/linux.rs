@@ -247,8 +247,39 @@ pub fn jitter_move(dx: i32, dy: i32) {
 
 /// macro key presses aren't wired up here yet: the virtual device only declares mouse buttons, so a
 /// keyboard key needs its own capabilities before uinput will accept it
-pub fn key_down(_vk: i32) {}
-pub fn key_up(_vk: i32) {}
+/// keys aren't injected on linux yet; the mouse buttons in a macro still are
+pub fn press_many(vks: &[i32]) {
+    for &vk in vks {
+        match vk {
+            0x01 => click_down(true),
+            0x02 => click_down(false),
+            _ => {}
+        }
+    }
+}
+
+pub fn release_many(vks: &[i32]) {
+    for &vk in vks.iter().rev() {
+        match vk {
+            0x01 => click_up(true),
+            0x02 => click_up(false),
+            _ => {}
+        }
+    }
+}
+
+pub fn button_down(is_left: bool) -> bool {
+    physical_button_held(is_left)
+}
+
+// the wheel isn't read on linux: the scroll clicker has nothing to count
+pub fn set_wheel_block(_block: bool) {}
+pub fn take_wheel() -> i32 {
+    0
+}
+pub fn minecraft_label() -> Option<String> {
+    None
+}
 
 pub fn key_held(vk: i32) -> bool {
     match vk {
@@ -343,9 +374,6 @@ pub fn any_window_focused() -> bool {
     true
 }
 pub fn is_minecraft_active() -> bool {
-    true
-}
-pub fn is_minecraft_running() -> bool {
     true
 }
 pub fn foreground_is_self() -> bool {

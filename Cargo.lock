@@ -717,6 +717,7 @@ dependencies = [
  "libc",
  "rfd",
  "rodio",
+ "ron",
  "serde",
  "tray-icon",
  "ureq",

@@ -4,6 +4,7 @@ pub mod timing;
 
 use crate::os;
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,14 @@ pub struct EngineSignals {
     pub left_click_seq: AtomicU64,
     /// set while a rebind is armed: pauses the engine so the bound key doesn't also toggle or click
     pub capturing: AtomicBool,
+    /// a macro is running its steps: the clickers, blockhit and the wheel stand aside so none of
+    /// their clicks land between a macro's slot switch and its hit
+    pub macro_active: AtomicBool,
+    /// the clicker threads have a button of their own down right now
+    pub left_clicking: AtomicBool,
+    pub right_clicking: AtomicBool,
+    /// which minecraft was found: window title, then edition and process. empty when none.
+    pub mc_label: Mutex<String>,
 }
 
 /// per-clicker config the engine reads, built from the ui's Clicker each frame
@@ -81,7 +90,10 @@ pub enum MacroStep {
     Key(i32),
     Attack,
     Use,
-    Wait(f32),
+    /// min..max ms, counted from the previous press
+    Wait(f32, f32),
+    /// `count` attacks, each min..max ms after the one before
+    Spam { count: u32, min: f32, max: f32 },
 }
 
 #[derive(Clone, PartialEq)]
@@ -92,6 +104,44 @@ pub struct MacroSnap {
     pub steps: Vec<MacroStep>,
 }
 
+/// what a wheel notch turns into
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WheelClick {
+    #[default]
+    Attack,
+    Use,
+    /// one direction attacks, the other uses
+    ByDirection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WheelDir {
+    #[default]
+    Both,
+    Down,
+    Up,
+}
+
+/// scroll wheel clicker: every notch of the wheel owes a click, paid out at up to max_cps
+#[derive(Clone, PartialEq)]
+pub struct WheelSnap {
+    pub enabled: bool,
+    pub click: WheelClick,
+    /// by direction: scrolling down attacks and up uses (or the other way round)
+    pub down_attacks: bool,
+    pub max_cps: f32,
+    /// notches per click, 0.25 (four clicks a notch) to 4 (a click every four notches)
+    pub per_click: f32,
+    pub direction: WheelDir,
+    pub only_ingame: bool,
+    pub avoid_gui: bool,
+    /// swallow the wheel while clicking, so the game never sees it change the hotbar slot
+    pub block_wheel: bool,
+    /// keep swallowing the wheel in game even while the clicker is off
+    pub disabler: bool,
+    pub hotkey_vk: i32,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct EngineConfig {
     pub left: ClickerSnap,
@@ -99,6 +149,7 @@ pub struct EngineConfig {
     pub panic_vk: i32,
     pub taskbar_vk: i32,
     pub blockhit: BlockHitSnap,
+    pub wheel: WheelSnap,
     pub macros: Vec<MacroSnap>,
     pub audio: AudioConfig,
 }
@@ -107,6 +158,7 @@ pub enum ToggleReq {
     Left,
     Right,
     BlockHit,
+    Wheel,
 }
 
 pub struct EngineHandle {
@@ -137,6 +189,10 @@ impl EngineHandle {
             taskbar_hidden: AtomicBool::new(false),
             left_click_seq: AtomicU64::new(0),
             capturing: AtomicBool::new(false),
+            macro_active: AtomicBool::new(false),
+            left_clicking: AtomicBool::new(false),
+            right_clicking: AtomicBool::new(false),
+            mc_label: Mutex::new(String::new()),
         });
         let config = Arc::new(Mutex::new(initial));
         let (tx, rx) = channel::<ToggleReq>();
@@ -168,6 +224,12 @@ impl EngineHandle {
             let s = signals.clone();
             let c = config.clone();
             joins.push(thread::spawn(move || macro_loop(s, c)));
+        }
+        {
+            let s = signals.clone();
+            let c = config.clone();
+            let a = audio.clone();
+            joins.push(thread::spawn(move || wheel_loop(s, c, a)));
         }
 
         EngineHandle {
@@ -280,7 +342,8 @@ fn trigger_held(snap: &ClickerSnap) -> bool {
     }
 }
 
-/// accurate wait that bails early if the engine stops or (unless in afk mode) the trigger is released
+/// accurate wait that bails early if the engine stops, a macro starts, or (unless in afk mode)
+/// the trigger is released
 fn precise_delay(ms: f64, sig: &EngineSignals, snap: &ClickerSnap, require_hold: bool) {
     if ms <= 0.0 {
         return;
@@ -288,7 +351,10 @@ fn precise_delay(ms: f64, sig: &EngineSignals, snap: &ClickerSnap, require_hold:
     let start = Instant::now();
     let target = dur_ms(ms);
     loop {
-        if !sig.running.load(Ordering::Relaxed) || (require_hold && !trigger_held(snap)) {
+        if !sig.running.load(Ordering::Relaxed)
+            || sig.macro_active.load(Ordering::Relaxed)
+            || (require_hold && !trigger_held(snap))
+        {
             break;
         }
         let elapsed = start.elapsed();
@@ -344,16 +410,19 @@ fn clicker_loop(
         let should = snap.enabled
             && !sig.panic.load(Ordering::Relaxed)
             && !sig.capturing.load(Ordering::Relaxed)
+            && !sig.macro_active.load(Ordering::Relaxed)
             && !os::foreground_is_self() // never click into our own window
             && focus_ok
             && !gui_block
             && !suspend
             && hold;
+        let clicking_flag = if is_left { &sig.left_clicking } else { &sig.right_clicking };
 
         if should {
             if !was_clicking {
                 sched.reset();
                 was_clicking = true;
+                clicking_flag.store(true, Ordering::Relaxed);
             }
             let (up_ms, down_ms) = if snap.humanize {
                 hd.get_delays(snap.min_cps, snap.max_cps, &mut rng)
@@ -367,8 +436,8 @@ fn clicker_loop(
                 play_click(&audio, audio_cfg);
             }
             precise_delay(comp_up, &sig, &snap, !snap.afk);
-            if !snap.afk && !trigger_held(&snap) {
-                continue; // released mid-cycle; next loop's else emits the trailing up
+            if (!snap.afk && !trigger_held(&snap)) || sig.macro_active.load(Ordering::Relaxed) {
+                continue; // released mid-cycle (or a macro took over); next loop's else emits the trailing up
             }
             os::click_down(is_left);
             if is_left {
@@ -386,7 +455,7 @@ fn clicker_loop(
                 precise_delay(dh, &sig, &snap, !snap.afk);
                 os::click_up(is_left);
                 precise_delay(dg, &sig, &snap, !snap.afk);
-                if snap.afk || trigger_held(&snap) {
+                if (snap.afk || trigger_held(&snap)) && !sig.macro_active.load(Ordering::Relaxed) {
                     os::click_down(is_left);
                     play_click(&audio, audio_cfg);
                 }
@@ -397,6 +466,7 @@ fn clicker_loop(
             if was_clicking {
                 os::click_up(is_left);
                 was_clicking = false;
+                clicking_flag.store(false, Ordering::Relaxed);
             }
             // double-click with the autoclicker idle: split the user's own press into two so a
             // manual click still reads as two. same gates as clicking, so panic, suspend,
@@ -404,6 +474,7 @@ fn clicker_loop(
             let dbl = snap.double_click
                 && !sig.panic.load(Ordering::Relaxed)
                 && !sig.capturing.load(Ordering::Relaxed)
+                && !sig.macro_active.load(Ordering::Relaxed)
                 && !os::foreground_is_self()
                 && focus_ok
                 && !gui_block
@@ -504,6 +575,7 @@ fn blockhit_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
         let ok = bh.enabled
             && !sig.panic.load(Ordering::Relaxed)
             && !sig.capturing.load(Ordering::Relaxed)
+            && !sig.macro_active.load(Ordering::Relaxed)
             && !os::foreground_is_self()
             && focus_ok;
 
@@ -593,39 +665,218 @@ fn macro_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
     }
 }
 
+/// the game reads input once a tick (50 ms) and handles hotbar keys before attack clicks, so
+/// presses that belong together (switch, then hit) go out in one call: the same tick, whatever
+/// the frame rate. a wait is counted from the previous press, not from its release, and the
+/// default waits sit at 60-70 ms, which is never the same tick again and nearly always the next.
 fn run_macro(steps: &[MacroStep], sig: &EngineSignals, rng: &mut Rng) {
     let alive = || {
         sig.running.load(Ordering::Relaxed)
             && !sig.panic.load(Ordering::Relaxed)
             && !sig.capturing.load(Ordering::Relaxed)
     };
-    for step in steps {
-        if !alive() {
-            return;
+    let wait_until = |t: Instant| {
+        while Instant::now() < t && alive() {
+            let left = t.saturating_duration_since(Instant::now());
+            if left > Duration::from_millis(2) {
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                std::hint::spin_loop();
+            }
         }
-        match step {
-            MacroStep::Key(vk) => {
-                os::key_down(*vk);
-                thread::sleep(Duration::from_millis(rng.range(12, 24) as u64));
-                os::key_up(*vk);
+    };
+    // the clickers back off (their delays bail on this flag) and release their button. a click
+    // of theirs after our slot switch would reset the attack cooldown the macro is counting on.
+    sig.macro_active.store(true, Ordering::Relaxed);
+    let settle = Instant::now() + Duration::from_millis(40);
+    while Instant::now() < settle
+        && (sig.left_clicking.load(Ordering::Relaxed) || sig.right_clicking.load(Ordering::Relaxed))
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut last_press: Option<Instant> = None;
+    let mut i = 0;
+    while i < steps.len() && alive() {
+        match &steps[i] {
+            MacroStep::Wait(min, max) => {
+                let from = last_press.unwrap_or_else(Instant::now);
+                wait_until(from + dur_ms(pick(*min, *max, rng)));
+                i += 1;
             }
-            MacroStep::Attack | MacroStep::Use => {
-                let left = matches!(step, MacroStep::Attack);
-                os::click_down(left);
-                thread::sleep(Duration::from_millis(rng.range(14, 28) as u64));
-                os::click_up(left);
-            }
-            MacroStep::Wait(ms) => {
-                let until = Instant::now() + dur_ms(*ms as f64);
-                while Instant::now() < until {
+            MacroStep::Spam { count, min, max } => {
+                for _ in 0..*count {
                     if !alive() {
-                        return;
+                        break;
                     }
-                    thread::sleep(Duration::from_millis(1));
+                    let gap = pick(*min, *max, rng);
+                    if let Some(t) = last_press {
+                        wait_until(t + dur_ms(gap));
+                    }
+                    // held for a good part of the gap, never so long the next press runs into it
+                    let hold = rng.range(8, 16).min(((gap * 0.45) as i32).max(3));
+                    os::press_many(&[0x01]);
+                    last_press = Some(Instant::now());
+                    sig.left_click_seq.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(hold as u64));
+                    os::release_many(&[0x01]);
                 }
+                i += 1;
+            }
+            _ => {
+                // a burst: every press up to the next wait, in one call
+                let mut vks: Vec<i32> = Vec::new();
+                while i < steps.len() {
+                    match &steps[i] {
+                        MacroStep::Key(vk) => {
+                            if *vk != 0 && !vks.contains(vk) {
+                                vks.push(*vk);
+                            }
+                        }
+                        MacroStep::Attack => {
+                            if !vks.contains(&0x01) {
+                                vks.push(0x01);
+                            }
+                        }
+                        MacroStep::Use => {
+                            if !vks.contains(&0x02) {
+                                vks.push(0x02);
+                            }
+                        }
+                        _ => break,
+                    }
+                    i += 1;
+                }
+                if vks.contains(&0x01) && !vks.contains(&0x02) && os::button_down(false) {
+                    // attacks are dropped while an item is in use, and a right click let go in the
+                    // same tick still counts as in use for that tick: release it first and give
+                    // the game a tick to notice. the hand or blockhit may have been holding it.
+                    os::release_many(&[0x02]);
+                    wait_until(Instant::now() + dur_ms(pick(60.0, 70.0, rng)));
+                    if !alive() {
+                        break;
+                    }
+                }
+                os::press_many(&vks);
+                last_press = Some(Instant::now());
+                if vks.contains(&0x01) {
+                    sig.left_click_seq.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(rng.range(12, 24) as u64));
+                os::release_many(&vks);
             }
         }
     }
+    sig.macro_active.store(false, Ordering::Relaxed);
+}
+
+// scroll wheel clicker: a notch of the wheel owes a click (or a fraction or several, per
+// "notches per click"), paid out no faster than max cps. owed clicks are forgotten when the wheel
+// turns the other way or sits still for 300 ms, so a flick never keeps clicking on its own. the
+// hook can swallow the wheel at the same time so the game never sees it change the hotbar slot.
+fn wheel_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Option<crate::audio::AudioHandle>) {
+    let mut rng = Rng::seeded(0x5C70);
+    let mut acc: i32 = 0; // wheel units toward the next click, signed by direction
+    let mut owed: u32 = 0;
+    let mut owed_left = true;
+    let mut last_notch = Instant::now();
+    let mut next_ok = Instant::now();
+    let mut down: Option<bool> = None; // a press of ours held right now, by button
+    let mut release_at = Instant::now();
+
+    while sig.running.load(Ordering::Relaxed) {
+        let (w, audio_cfg) = {
+            let c = lock_cfg(&cfg);
+            (c.wheel.clone(), c.audio)
+        };
+        let focus_ok = if w.only_ingame {
+            sig.mc_focused.load(Ordering::Relaxed)
+        } else {
+            sig.any_focused.load(Ordering::Relaxed)
+        };
+        // in a menu the wheel is the game's again, scroll clicker or disabler alike
+        let in_play = !(w.avoid_gui && w.only_ingame && os::cursor_visible());
+        let base = !sig.panic.load(Ordering::Relaxed)
+            && !sig.capturing.load(Ordering::Relaxed)
+            && !os::foreground_is_self()
+            && focus_ok
+            && in_play;
+        let active = w.enabled && base && !sig.macro_active.load(Ordering::Relaxed);
+        // the disabler only ever takes the wheel away from the game itself, never from other apps
+        let disable = w.disabler
+            && !sig.panic.load(Ordering::Relaxed)
+            && !sig.capturing.load(Ordering::Relaxed)
+            && sig.mc_focused.load(Ordering::Relaxed)
+            && !os::cursor_visible();
+        os::set_wheel_block((active && w.block_wheel) || disable);
+
+        let delta = os::take_wheel();
+        let now = Instant::now();
+        if let Some(left) = down {
+            if now >= release_at {
+                os::click_up(left);
+                down = None;
+            }
+        }
+        if !active {
+            acc = 0;
+            owed = 0;
+            thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+        if delta != 0 {
+            let wanted = match w.direction {
+                WheelDir::Both => true,
+                WheelDir::Down => delta < 0,
+                WheelDir::Up => delta > 0,
+            };
+            if wanted {
+                if acc != 0 && (acc > 0) != (delta > 0) {
+                    acc = 0; // turned the other way: start over
+                    owed = 0;
+                }
+                acc += delta;
+                let per = (w.per_click.clamp(0.25, 4.0) * 120.0).round() as i32;
+                let n = acc.abs() / per;
+                if n > 0 {
+                    acc -= n * per * acc.signum();
+                    let left = match w.click {
+                        WheelClick::Attack => true,
+                        WheelClick::Use => false,
+                        WheelClick::ByDirection => (delta < 0) == w.down_attacks,
+                    };
+                    if owed > 0 && left != owed_left {
+                        owed = 0;
+                    }
+                    owed_left = left;
+                    // a quick spin can't bank more than a moment's worth of clicks
+                    let cap = 3.max(2 * (120.0 / w.per_click.max(0.25)).ceil() as u32);
+                    owed = (owed + n as u32).min(cap);
+                }
+                last_notch = now;
+            }
+        }
+        if owed > 0 && now.duration_since(last_notch) > Duration::from_millis(300) {
+            owed = 0;
+            acc = 0;
+        }
+        if owed > 0 && down.is_none() && now >= next_ok {
+            os::click_down(owed_left);
+            if owed_left {
+                sig.left_click_seq.fetch_add(1, Ordering::Relaxed);
+            }
+            play_click(&audio, audio_cfg);
+            down = Some(owed_left);
+            release_at = now + dur_ms(rng.range(6, 14) as f64);
+            next_ok = now + dur_ms(1000.0 / w.max_cps.clamp(1.0, 60.0) as f64);
+            owed -= 1;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    if let Some(left) = down {
+        os::click_up(left);
+    }
+    os::set_wheel_block(false);
 }
 
 /// uniform pick between two ms bounds, in either order
@@ -692,6 +943,7 @@ fn key_poll_loop(
     let mut panic_was = true;
     let mut taskbar_was = true;
     let mut blockhit_was = true;
+    let mut wheel_was = true;
     let mut prime_lmb_was = true; // physical left, for press edges
     let mut prime = PrimeGesture { first: None };
     let mut last_focus = Instant::now()
@@ -707,6 +959,7 @@ fn key_poll_loop(
             panic_was = true;
             taskbar_was = true;
             blockhit_was = true;
+            wheel_was = true;
             prime_lmb_was = true;
             prime.reset();
             sig.suspend_left.store(false, Ordering::Relaxed);
@@ -751,6 +1004,11 @@ fn key_poll_loop(
         edge(snap.blockhit.hotkey_vk, &mut blockhit_was, || {
             lock_cfg(&cfg).blockhit.enabled ^= true;
             let _ = tx.send(ToggleReq::BlockHit);
+            ctx.request_repaint();
+        });
+        edge(snap.wheel.hotkey_vk, &mut wheel_was, || {
+            lock_cfg(&cfg).wheel.enabled ^= true;
+            let _ = tx.send(ToggleReq::Wheel);
             ctx.request_repaint();
         });
 
@@ -808,8 +1066,14 @@ fn key_poll_loop(
         if last_focus.elapsed() >= Duration::from_millis(150) {
             sig.mc_focused
                 .store(os::is_minecraft_active(), Ordering::Relaxed);
-            sig.mc_running
-                .store(os::is_minecraft_running(), Ordering::Relaxed);
+            let label = os::minecraft_label();
+            sig.mc_running.store(label.is_some(), Ordering::Relaxed);
+            if let Ok(mut l) = sig.mc_label.lock() {
+                let label = label.unwrap_or_default();
+                if *l != label {
+                    *l = label;
+                }
+            }
             sig.any_focused
                 .store(os::any_window_focused(), Ordering::Relaxed);
             last_focus = Instant::now();

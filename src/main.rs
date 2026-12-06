@@ -271,6 +271,8 @@ enum RebindTarget {
     Panic,
     Taskbar,
     BlockHit,
+    /// the scroll wheel clicker's toggle
+    Wheel,
     /// a macro's trigger key, by index into `macros`
     Macro(usize),
     /// the key minecraft uses for hotbar slot n (0-based)
@@ -284,6 +286,14 @@ enum RebindTarget {
 enum MacroSel {
     BlockHit,
     Preset(usize),
+}
+
+/// which clicker the clicker screen is showing
+#[derive(Clone, Copy, PartialEq)]
+enum ClickerPage {
+    Left,
+    Right,
+    Wheel,
 }
 
 fn default_panic_key() -> String {
@@ -363,6 +373,57 @@ impl Default for BlockHit {
     }
 }
 
+/// scroll wheel clicker: every notch of the wheel becomes a click
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Wheel {
+    enabled: bool,
+    click: engine::WheelClick,
+    /// by direction: scrolling down attacks (else it uses, and up attacks)
+    down_attacks: bool,
+    max_cps: f32,
+    per_click: f32,
+    direction: engine::WheelDir,
+    only_ingame: bool,
+    avoid_gui: bool,
+    block_wheel: bool,
+    disabler: bool,
+    hotkey: String,
+}
+
+impl Default for Wheel {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            click: engine::WheelClick::Attack,
+            down_attacks: true,
+            max_cps: 30.0,
+            per_click: 1.0,
+            direction: engine::WheelDir::Both,
+            only_ingame: true,
+            avoid_gui: true,
+            block_wheel: true,
+            disabler: false,
+            hotkey: "None".into(),
+        }
+    }
+}
+
+fn wheel_snap(w: &Wheel) -> engine::WheelSnap {
+    engine::WheelSnap {
+        enabled: w.enabled,
+        click: w.click,
+        down_attacks: w.down_attacks,
+        max_cps: w.max_cps,
+        per_click: w.per_click,
+        direction: w.direction,
+        only_ingame: w.only_ingame,
+        avoid_gui: w.avoid_gui,
+        block_wheel: w.block_wheel,
+        disabler: w.disabler,
+        hotkey_vk: engine::vk_from_name(&w.hotkey),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 enum BgKind {
     #[default]
@@ -410,6 +471,8 @@ struct Config {
     #[serde(default)]
     blockhit: BlockHit,
     #[serde(default)]
+    wheel: Wheel,
+    #[serde(default)]
     custom_wav: Option<std::path::PathBuf>,
     #[serde(default)]
     macros: Vec<macros::Macro>,
@@ -424,10 +487,10 @@ struct Config {
 
 struct CitronApp {
     tab: Tab,
-    /// which side the clicker screen is showing
-    side_left: bool,
+    page: ClickerPage,
     left: Clicker,
     right: Clicker,
+    wheel: Wheel,
     right_hold: bool,
     sounds_on: bool,
     pack: Pack,
@@ -465,6 +528,8 @@ struct CitronApp {
     macro_sel: MacroSel,
     /// result of the last options.txt import, shown under the hotbar
     hotbar_note: Option<String>,
+    /// a custom macro's hotbar slot being named, with the text so far
+    slot_edit: Option<(u8, String)>,
     /// custom macros: showing the script instead of the visual steps
     macro_script_view: bool,
     /// the script being typed, while it doesn't parse yet, and why
@@ -555,6 +620,7 @@ impl CitronApp {
                     only_ingame: true,
                     hotkey_vk: 0,
                 },
+                wheel: wheel_snap(&Wheel::default()),
                 macros: Vec::new(),
                 audio: engine::AudioConfig {
                     enabled: true,
@@ -569,9 +635,10 @@ impl CitronApp {
         let tray_mgr = tray::TrayManager::new(tray_rgba, tray_w, tray_h);
         let mut app = Self {
             tab: Tab::Clicker,
-            side_left: true,
+            page: ClickerPage::Left,
             left,
             right,
+            wheel: Wheel::default(),
             right_hold: true,
             sounds_on: true,
             pack: Pack::Default,
@@ -608,6 +675,7 @@ impl CitronApp {
             hotbar: macros::default_hotbar(),
             macro_sel: MacroSel::BlockHit,
             hotbar_note: None,
+            slot_edit: None,
             macro_script_view: false,
             macro_script_draft: None,
             macro_script_err: None,
@@ -626,8 +694,8 @@ impl CitronApp {
                 app.apply(cfg);
             }
         }
-        // `--tab macros|settings`, `--right` and `--macro <id>` open straight onto a screen, for
-        // screenshots and testing
+        // `--tab macros|settings`, `--right`, `--wheel` and `--macro <id>` open straight onto a
+        // screen, for screenshots and testing
         let args: Vec<String> = std::env::args().collect();
         let arg = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
         match arg("--tab").as_deref() {
@@ -636,7 +704,10 @@ impl CitronApp {
             _ => {}
         }
         if args.iter().any(|a| a == "--right") {
-            app.side_left = false;
+            app.page = ClickerPage::Right;
+        }
+        if args.iter().any(|a| a == "--wheel") {
+            app.page = ClickerPage::Wheel;
         }
         if let Some(k) = arg("--macro").and_then(|id| app.macros.iter().position(|m| m.id == id)) {
             app.macro_sel = MacroSel::Preset(k);
@@ -696,6 +767,7 @@ impl CitronApp {
             screen_hide: self.screen_hide,
             taskbar_key: self.taskbar_key.clone(),
             blockhit: self.blockhit.clone(),
+            wheel: self.wheel.clone(),
             custom_wav: self.custom_wav.clone(),
             macros: self.macros.clone(),
             hotbar: self.hotbar.clone(),
@@ -720,6 +792,7 @@ impl CitronApp {
             ("left hotkey", &mut self.left.hotkey),
             ("right hotkey", &mut self.right.hotkey),
             ("blockhit hotkey", &mut self.blockhit.hotkey),
+            ("scroll clicker hotkey", &mut self.wheel.hotkey),
         ] {
             if is_primary_click(key) {
                 *key = "None".into();
@@ -759,6 +832,7 @@ impl CitronApp {
         self.screen_hide = c.screen_hide;
         self.taskbar_key = c.taskbar_key;
         self.blockhit = c.blockhit;
+        self.wheel = c.wheel;
         self.custom_wav = c.custom_wav;
         self.macros = macros::merge(&c.macros);
         self.hotbar = c.hotbar;
@@ -812,7 +886,10 @@ impl CitronApp {
                         }
                         macros::Step::Attack { .. } => MacroStep::Attack,
                         macros::Step::Use { .. } => MacroStep::Use,
-                        macros::Step::Wait { ms, .. } => MacroStep::Wait(*ms),
+                        macros::Step::Wait { min, max, .. } => MacroStep::Wait(*min, max.max(*min)),
+                        macros::Step::Spam { count, min, max, .. } => {
+                            MacroStep::Spam { count: *count, min: *min, max: max.max(*min) }
+                        }
                         macros::Step::Hotbar { slot } => MacroStep::Key(self.hotbar_vk(*slot)),
                         macros::Step::Key { key } => MacroStep::Key(engine::vk_from_name(key)),
                     })
@@ -837,6 +914,7 @@ impl CitronApp {
                 only_ingame: self.blockhit.only_ingame,
                 hotkey_vk: engine::vk_from_name(&self.blockhit.hotkey),
             },
+            wheel: wheel_snap(&self.wheel),
             macros: self.macro_snaps(),
             audio: engine::AudioConfig {
                 enabled: self.sounds_on,
@@ -853,6 +931,7 @@ impl CitronApp {
                 ToggleReq::Left => self.left.enabled = !self.left.enabled,
                 ToggleReq::Right => self.right.enabled = !self.right.enabled,
                 ToggleReq::BlockHit => self.blockhit.enabled = !self.blockhit.enabled,
+                ToggleReq::Wheel => self.wheel.enabled = !self.wheel.enabled,
             }
         }
         let ec = self.to_engine_config();
@@ -1086,6 +1165,7 @@ impl CitronApp {
                     RebindTarget::Panic => self.panic_key = name,
                     RebindTarget::Taskbar => self.taskbar_key = name,
                     RebindTarget::BlockHit => self.blockhit.hotkey = name,
+                    RebindTarget::Wheel => self.wheel.hotkey = name,
                     RebindTarget::Macro(i) => {
                         if let Some(m) = self.macros.get_mut(i) {
                             m.key = name;
@@ -1136,6 +1216,7 @@ fn binds_action(target: RebindTarget) -> bool {
         RebindTarget::Panic
         | RebindTarget::Taskbar
         | RebindTarget::BlockHit
+        | RebindTarget::Wheel
         | RebindTarget::Macro(_)
         | RebindTarget::Hotbar(_)
         | RebindTarget::MacroStep(..) => true,
@@ -1273,11 +1354,13 @@ impl eframe::App for CitronApp {
             self.last_pack = self.pack;
         }
 
-        // pause the engine while a rebind is armed so the bound key can't toggle/click
+        // pause the engine while a rebind is armed so the bound key can't toggle/click. typing
+        // into one of our own text boxes is the same thing: a name shouldn't flip hotkeys
+        let typing = ctx.input(|i| i.focused) && ctx.text_edit_focused();
         self.engine
             .signals
             .capturing
-            .store(self.rebind.is_some(), Ordering::Relaxed);
+            .store(self.rebind.is_some() || typing, Ordering::Relaxed);
 
         self.sync_system(&ctx);
         self.tray_menu_popup(&ctx);

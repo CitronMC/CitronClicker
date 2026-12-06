@@ -3,7 +3,7 @@
 
 use std::ptr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
@@ -27,8 +27,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
     PostThreadMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongW, SW_HIDE, SW_SHOW, SetWindowDisplayAffinity, SetWindowLongW,
@@ -39,6 +39,10 @@ static PHYS_LMB: AtomicBool = AtomicBool::new(false);
 static PHYS_RMB: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SEND_LOCK: Mutex<()> = Mutex::new(());
+/// wheel units turned since the engine last looked (120 per notch on most mice, away = positive)
+static WHEEL_ACC: AtomicI32 = AtomicI32::new(0);
+/// while set, physical wheel events stop at the hook and never reach the game
+static WHEEL_BLOCK: AtomicBool = AtomicBool::new(false);
 
 pub fn begin_timer_period() {
     // 1ms timer res so sleep(1) is tight enough to only spin the last ~2ms of a cycle
@@ -58,7 +62,8 @@ pub fn small_icon_px() -> u32 {
 }
 
 /// low-level mouse hook. runs on the pump thread, must never block/alloc/panic. only physical
-/// (non-injected) events touch the flags so our own clicks don't feed back.
+/// (non-injected) events touch the flags so our own clicks don't feed back. the wheel is counted
+/// here too, and swallowed (a nonzero return ends the hook chain) while the engine asks for it.
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
@@ -68,11 +73,35 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 WM_LBUTTONUP => PHYS_LMB.store(false, Ordering::Relaxed),
                 WM_RBUTTONDOWN => PHYS_RMB.store(true, Ordering::Relaxed),
                 WM_RBUTTONUP => PHYS_RMB.store(false, Ordering::Relaxed),
+                WM_MOUSEWHEEL => {
+                    // the high word is a signed delta: +120 per notch away, -120 toward you
+                    let delta = (info.mouseData >> 16) as u16 as i16 as i32;
+                    WHEEL_ACC.fetch_add(delta, Ordering::Relaxed);
+                    if WHEEL_BLOCK.load(Ordering::Relaxed) {
+                        return 1;
+                    }
+                }
                 _ => {}
             }
         }
     }
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// swallow (or pass on) the physical wheel from here on
+pub fn set_wheel_block(block: bool) {
+    WHEEL_BLOCK.store(block, Ordering::Relaxed);
+}
+
+/// wheel units turned since the last call, signed (away from you is positive)
+pub fn take_wheel() -> i32 {
+    WHEEL_ACC.swap(0, Ordering::Relaxed)
+}
+
+/// is the button down as the system sees it, our own injected presses included
+pub fn button_down(is_left: bool) -> bool {
+    let vk = if is_left { 0x01 } else { 0x02 };
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
 /// spawn the hook thread (installs wh_mouse_ll + pumps). returns its tid for shutdown.
@@ -172,19 +201,38 @@ pub fn jitter_move(dx: i32, dy: i32) {
     send_mouse(MOUSEEVENTF_MOVE, dx, dy);
 }
 
-/// press a key for a macro. sent by scancode, so it lands on the same physical key whatever the
-/// keyboard layout. mouse-button binds go out as mouse events.
-pub fn key_down(vk: i32) {
-    send_key(vk, false);
+/// press several keys (or mouse buttons) for a macro in one sendinput call, so they reach the game
+/// as one batch of events: a slot switch and its hit are then read in the same tick. keys go by
+/// scancode, so they land on the same physical key whatever the keyboard layout; mouse-button
+/// binds go out as mouse events.
+pub fn press_many(vks: &[i32]) {
+    send_many(vks, false);
 }
 
-pub fn key_up(vk: i32) {
-    send_key(vk, true);
+/// release in reverse order of the press
+pub fn release_many(vks: &[i32]) {
+    send_many(vks, true);
 }
 
-fn send_key(vk: i32, up: bool) {
+fn send_many(vks: &[i32], up: bool) {
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len());
+    if up {
+        inputs.extend(vks.iter().rev().filter_map(|&vk| input_for(vk, true)));
+    } else {
+        inputs.extend(vks.iter().filter_map(|&vk| input_for(vk, false)));
+    }
+    if inputs.is_empty() {
+        return;
+    }
+    let _g = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn input_for(vk: i32, up: bool) -> Option<INPUT> {
     let input = match vk {
-        0 => return,
+        0 => return None,
         0x01 | 0x02 | 0x04 | 0x05 | 0x06 => {
             let (down_f, up_f, data) = match vk {
                 0x01 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
@@ -225,10 +273,7 @@ fn send_key(vk: i32, up: bool) {
             }
         }
     };
-    let _g = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-    }
+    Some(input)
 }
 
 pub fn cursor_visible() -> bool {
@@ -505,18 +550,53 @@ unsafe extern "system" fn enum_mc(hwnd: HWND, lparam: isize) -> i32 {
     let title = window_title(hwnd).to_lowercase();
     if (has_render_class(&cls) || cls == "bedrock" || title.contains("minecraft")) && hwnd_is_mc(hwnd)
     {
-        unsafe { *(lparam as *mut bool) = true };
+        unsafe { *(lparam as *mut HWND) = hwnd };
         return 0; // found, stop enumerating
     }
     1
 }
 
-/// true if an mc window exists anywhere (running, even if not focused). for the status badge,
-/// unlike is_minecraft_active which the clicker uses.
-pub fn is_minecraft_running() -> bool {
-    let mut found = false;
+/// the first mc game window anywhere, focused or not
+fn minecraft_window() -> HWND {
+    let mut found: HWND = ptr::null_mut();
     unsafe {
-        EnumWindows(Some(enum_mc), &mut found as *mut bool as isize);
+        EnumWindows(Some(enum_mc), &mut found as *mut HWND as isize);
     }
     found
+}
+
+/// which minecraft the badge is talking about: its window title on one line, the edition and
+/// process on the next. none when no game window is up (running or not, focused or not, unlike
+/// is_minecraft_active which the clicker uses).
+pub fn minecraft_label() -> Option<String> {
+    let hwnd = minecraft_window();
+    if hwnd.is_null() {
+        return None;
+    }
+    let title = window_title(hwnd);
+    let cls = window_class(hwnd).to_lowercase();
+    let pname = foreground_process_name(hwnd);
+    let edition = if cls == "bedrock" || pname.eq_ignore_ascii_case("minecraft.windows") {
+        "Bedrock"
+    } else if has_render_class(&cls) || pname.eq_ignore_ascii_case("javaw") || pname.eq_ignore_ascii_case("java") {
+        "Java"
+    } else {
+        ""
+    };
+    let mut s = title.trim().to_string();
+    if s.is_empty() {
+        s = "Minecraft".into();
+    }
+    let mut detail: Vec<String> = Vec::new();
+    if !edition.is_empty() {
+        detail.push(edition.into());
+    }
+    if !pname.is_empty() {
+        detail.push(format!("{pname}.exe"));
+    }
+    if !detail.is_empty() {
+        s.push('\n');
+        s.push_str(&detail.join(", "));
+    }
+    Some(s)
 }

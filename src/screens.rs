@@ -91,29 +91,47 @@ fn new_row(ui: &mut Ui) -> bool {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-/// the nine hotbar slots with minecraft's key under each. `used` lights a slot and names it.
-/// returns a slot key that was clicked (to rebind) and whether import was pressed.
+/// what the hotbar strip asks of its caller
+#[derive(Default)]
+struct StripOut {
+    arm: Option<RebindTarget>,
+    import: Option<macros::Edition>,
+    /// a slot name typed and confirmed
+    rename: Option<(u8, String)>,
+}
+
+/// the nine hotbar slots with minecraft's key under each. `used` lights a slot and names it. with
+/// `edit` the names are the user's to change: a click on a lit slot opens a box in it.
 fn hotbar_strip(
     ui: &mut Ui,
     hotbar: &[String; 9],
     used: &[Option<String>],
     rebind: Option<RebindTarget>,
     note: Option<&str>,
+    mut edit: Option<&mut Option<(u8, String)>>,
     accent: Color32,
-) -> (Option<RebindTarget>, bool) {
-    let mut arm = None;
-    let mut import = false;
+) -> StripOut {
+    let mut out = StripOut::default();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Hotbar").font(ui::body(13.0)).color(LABEL));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            import = ui::text_btn(ui, "Import keys from Minecraft").clicked();
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui::text_btn(ui, "Bedrock").on_hover_text("Read the keys Bedrock has saved").clicked() {
+                out.import = Some(macros::Edition::Bedrock);
+            }
+            if ui::text_btn(ui, "Java").on_hover_text("Read the keys from your Java launcher's options.txt").clicked() {
+                out.import = Some(macros::Edition::Java);
+            }
+            sub(ui, "Import keys from");
         });
     });
     let (strip, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 76.0), Sense::hover());
     ui.painter().rect_filled(strip, CornerRadius::same(10), WELL);
     let gap = 5.0;
     let sw = (strip.width() - 12.0 - gap * 8.0) / 9.0;
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     for s in 0..9 {
+        let slot_no = s as u8 + 1;
         let x = strip.left() + 6.0 + s as f32 * (sw + gap);
         let cell = Rect::from_min_size(Pos2::new(x, strip.top() + 6.0), Vec2::new(sw, 40.0));
         let name = used.get(s).cloned().flatten();
@@ -125,9 +143,59 @@ fn hotbar_strip(
             Stroke::new(if lit { 1.5_f32 } else { 1.0 }, if lit { accent } else { ui::alpha(TEXT, 0.06) }),
             StrokeKind::Inside,
         );
-        if let Some(name) = name.filter(|n| !n.is_empty()) {
-            let short = if name.len() > 6 { name[..name.find(' ').unwrap_or(name.len()).min(6)].to_string() } else { name };
-            ui::text(ui, cell.center(), Align2::CENTER_CENTER, &short, ui::medium(10.0), TEXT);
+        let editing = edit
+            .as_ref()
+            .is_some_and(|e| e.as_ref().is_some_and(|(sl, _)| *sl == slot_no));
+        if editing {
+            let slot_edit = edit.as_mut().unwrap();
+            let (_, draft) = slot_edit.as_mut().unwrap();
+            let resp = ui
+                .scope(|ui| {
+                    ui::field_style(ui, accent);
+                    ui.put(
+                        cell.shrink2(Vec2::new(3.0, 8.0)),
+                        egui::TextEdit::singleline(draft)
+                            .font(ui::medium(10.5))
+                            .hint_text("Name")
+                            .char_limit(macros::MAX_SLOT_NAME)
+                            .margin(Vec2::new(5.0, 3.0)),
+                    )
+                })
+                .inner;
+            if escape {
+                **slot_edit = None; // dropped, nothing renamed
+            } else if resp.lost_focus() {
+                out.rename = Some((slot_no, draft.clone()));
+                **slot_edit = None;
+            } else if !resp.has_focus() {
+                resp.request_focus();
+            }
+        } else if let Some(name) = name {
+            if name.is_empty() {
+                // a slot in use with no name yet: the number, and a nudge where names are editable
+                let hint = if edit.is_some() { "name" } else { "" };
+                ui::text(ui, cell.center() - Vec2::new(0.0, if hint.is_empty() { 0.0 } else { 5.0 }), Align2::CENTER_CENTER, &slot_no.to_string(), ui::medium(11.0), SUB);
+                if !hint.is_empty() {
+                    ui::text(ui, cell.center() + Vec2::new(0.0, 7.0), Align2::CENTER_CENTER, hint, ui::body(9.5), MUTED);
+                }
+            } else {
+                let shown = ui::ellipsize(ui, &name, ui::medium(10.0), sw - 8.0);
+                ui::text(ui, cell.center(), Align2::CENTER_CENTER, &shown, ui::medium(10.0), TEXT);
+            }
+            if lit && edit.is_some() {
+                let resp = ui.interact(cell, egui::Id::new(("slot_name", s)), Sense::click());
+                let mut tip = "Click to name this slot".to_string();
+                if !name.is_empty() && ui::ellipsize(ui, &name, ui::medium(10.0), sw - 8.0) != name {
+                    tip = format!("{name}\nClick to rename");
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::Text).on_hover_text(tip).clicked() {
+                    if let Some(e) = edit.as_mut() {
+                        **e = Some((slot_no, name.clone()));
+                    }
+                }
+            } else if !name.is_empty() && ui::ellipsize(ui, &name, ui::medium(10.0), sw - 8.0) != name {
+                ui.interact(cell, egui::Id::new(("slot_full_name", s)), Sense::hover()).on_hover_text(name);
+            }
         }
         // the key under the slot is a rebind target of its own
         let kr = Rect::from_min_size(Pos2::new(x, cell.bottom() + 4.0), Vec2::new(sw, 20.0));
@@ -142,14 +210,14 @@ fn hotbar_strip(
         let col = if listening { accent } else if lit { LABEL } else { ui::lerp(MUTED, LABEL, hov) };
         ui::text(ui, kr.center(), Align2::CENTER_CENTER, key, ui::mono(10.5), col);
         if resp.on_hover_text("Click, then press the key Minecraft uses for this slot").clicked() {
-            arm = Some(target);
+            out.arm = Some(target);
         }
     }
     if let Some(note) = note {
         ui.add_space(2.0);
         sub(ui, note);
     }
-    (arm, import)
+    out
 }
 
 fn load_bg(path: &std::path::Path) -> Result<egui::ColorImage, String> {
@@ -251,6 +319,7 @@ impl CitronApp {
     pub(crate) fn title_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let accent = self.accent;
         let mc = self.engine.signals.mc_running.load(Ordering::Relaxed);
+        let mc_label = self.engine.signals.mc_label.lock().map(|l| l.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.set_height(60.0);
             ui.add_space(20.0);
@@ -280,9 +349,13 @@ impl CitronApp {
                     ui.add_space(12.0);
                     let s = "Minecraft found";
                     let w = ui::text_width(ui, s, ui::body(12.5));
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(w + 14.0, 20.0), Sense::hover());
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w + 14.0, 20.0), Sense::hover());
                     ui::status_dot(ui, Pos2::new(r.left() + 3.0, r.center().y), 1.0, accent);
                     ui::text(ui, Pos2::new(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, s, ui::body(12.5), LABEL);
+                    // which window the badge means: title, then edition and process
+                    if !mc_label.is_empty() {
+                        resp.on_hover_text(mc_label.as_str());
+                    }
                 }
             });
         });
@@ -349,24 +422,34 @@ impl CitronApp {
 
         ui.horizontal(|ui| {
             ui.set_height(36.0);
-            let mut sel = usize::from(!self.side_left);
-            if ui::segmented(ui, "clicker_side", &["Left click", "Right click"], &mut sel) {
-                self.side_left = sel == 0;
+            let pages = [ClickerPage::Left, ClickerPage::Right, ClickerPage::Wheel];
+            let mut sel = pages.iter().position(|p| *p == self.page).unwrap_or(0);
+            if ui::segmented(ui, "clicker_side", &["Left click", "Right click", "Scroll wheel"], &mut sel) {
+                self.page = pages[sel];
             }
-            let is_left = self.side_left;
-            let ck = if is_left { &mut self.left } else { &mut self.right };
+            let (enabled, hotkey, target) = match self.page {
+                ClickerPage::Left => (&mut self.left.enabled, &self.left.hotkey, RebindTarget::Clicker { is_left: true, slot: BindSlot::Hotkey }),
+                ClickerPage::Right => (&mut self.right.enabled, &self.right.hotkey, RebindTarget::Clicker { is_left: false, slot: BindSlot::Hotkey }),
+                ClickerPage::Wheel => (&mut self.wheel.enabled, &self.wheel.hotkey, RebindTarget::Wheel),
+            };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui::toggle(ui, &mut ck.enabled, accent);
+                ui::toggle(ui, enabled, accent);
                 ui.add_space(6.0);
-                let target = RebindTarget::Clicker { is_left, slot: BindSlot::Hotkey };
-                if ui::keycap(ui, &ck.hotkey, rebind == Some(target), accent).clicked() {
+                if ui::keycap(ui, hotkey, rebind == Some(target), accent).clicked() {
                     arm = Some(target);
                 }
                 ui.label(RichText::new("Toggle").font(ui::body(12.5)).color(SUB));
             });
         });
 
-        let is_left = self.side_left;
+        if self.page == ClickerPage::Wheel {
+            self.wheel_page(ui);
+            if let Some(t) = arm {
+                self.arm(&ctx, t);
+            }
+            return;
+        }
+        let is_left = self.page == ClickerPage::Left;
         let ck = if is_left { &mut self.left } else { &mut self.right };
 
         ui::card(ui, Vec2::new(20.0, 14.0), |ui| {
@@ -455,6 +538,89 @@ impl CitronApp {
         if let Some(t) = arm {
             self.arm(&ctx, t);
         }
+    }
+
+    /// the scroll wheel clicker: notches become clicks, paid out at up to a max speed
+    fn wheel_page(&mut self, ui: &mut Ui) {
+        let accent = self.accent;
+        let w = &mut self.wheel;
+
+        ui::card(ui, Vec2::new(20.0, 14.0), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new("Scroll to click").font(ui::title_sb(15.0)).color(TEXT));
+            wrapped(
+                ui,
+                "Every notch of the wheel owes a click. Spin it and the clicks come out at up to the max \
+                 speed; turn the other way or stop for a moment and whatever is still owed is dropped.",
+                12.0,
+                SUB,
+            );
+            ui.add_space(6.0);
+            ui::slider_row(ui, "Max speed", LABEL_W, &mut w.max_cps, 5.0..=60.0, 0, "cps", accent);
+            ui::slider_row(ui, "Notches per click", LABEL_W, &mut w.per_click, 0.25..=4.0, 2, "", accent);
+            if w.per_click < 1.0 {
+                sub(ui, &format!("One notch is {} clicks", (1.0 / w.per_click.max(0.25)).round() as i32));
+            } else if w.per_click > 1.0 {
+                sub(ui, &format!("A click every {:.2} notches", w.per_click));
+            }
+        });
+
+        ui::card(ui, Vec2::new(20.0, 2.0), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let kinds = [engine::WheelClick::Attack, engine::WheelClick::Use, engine::WheelClick::ByDirection];
+            ui.horizontal(|ui| {
+                ui.set_height(48.0);
+                ui::row_label(ui, "Click", LABEL_W);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut sel = kinds.iter().position(|k| *k == w.click).unwrap_or(0);
+                    if ui::segmented(ui, "wheel_click", &["Attack", "Use", "By direction"], &mut sel) {
+                        w.click = kinds[sel];
+                    }
+                });
+            });
+            if w.click == engine::WheelClick::ByDirection {
+                ui::hairline(ui);
+                ui.horizontal(|ui| {
+                    ui.set_height(48.0);
+                    ui::row_label(ui, "Scrolling down", LABEL_W);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut sel = usize::from(!w.down_attacks);
+                        if ui::segmented(ui, "wheel_down", &["Attacks", "Uses"], &mut sel) {
+                            w.down_attacks = sel == 0;
+                        }
+                        sub(ui, "and up does the other");
+                    });
+                });
+            }
+            ui::hairline(ui);
+            let dirs = [engine::WheelDir::Both, engine::WheelDir::Down, engine::WheelDir::Up];
+            ui.horizontal(|ui| {
+                ui.set_height(48.0);
+                ui::row_label(ui, "Direction", LABEL_W);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut sel = dirs.iter().position(|d| *d == w.direction).unwrap_or(0);
+                    if ui::segmented(ui, "wheel_dir", &["Both ways", "Down only", "Up only"], &mut sel) {
+                        w.direction = dirs[sel];
+                    }
+                });
+            });
+        });
+
+        ui::card(ui, Vec2::new(16.0, 6.0), |ui| {
+            ui.columns(2, |c| {
+                for col in c.iter_mut() {
+                    col.spacing_mut().item_spacing.y = 0.0;
+                }
+                ui::checkbox(&mut c[0], &mut w.only_ingame, "Only in Minecraft", "", accent)
+                    .on_hover_text("Only clicks while Minecraft is the active window");
+                ui::checkbox(&mut c[1], &mut w.avoid_gui, "Pause in menus", "", accent)
+                    .on_hover_text("The wheel is the game's again while an inventory, chest or menu is open");
+                ui::checkbox(&mut c[0], &mut w.block_wheel, "Block the wheel", "", accent)
+                    .on_hover_text("While this clicker is on, scrolling never reaches the game, so the wheel can't change your hotbar slot");
+                ui::checkbox(&mut c[1], &mut w.disabler, "Keep it blocked when off", "", accent)
+                    .on_hover_text("Swallow the wheel in game even while the scroll clicker is off: a wheel disabler");
+            });
+        });
     }
 
     // ---------------------------------------------------------------------------------- macros
@@ -580,8 +746,8 @@ impl CitronApp {
         let used: Vec<Option<String>> = (1..=9u8)
             .map(|s| m.roles.iter().find(|r| r.slot == s).map(|r| r.name.clone()))
             .collect();
-        let (a, import) = hotbar_strip(ui, &hotbar, &used, rebind, note.as_deref(), accent);
-        arm = arm.or(a);
+        let strip = hotbar_strip(ui, &hotbar, &used, rebind, note.as_deref(), None, accent);
+        arm = arm.or(strip.arm);
         ui.add_space(14.0);
 
         ui.horizontal(|ui| {
@@ -624,10 +790,25 @@ impl CitronApp {
                                     sub(ui, if left { "left click" } else { "right click" });
                                 });
                             }
-                            Step::Wait { label, ms } => {
-                                // fixed label width so every wait's slider starts at the same x
+                            Step::Wait { label, min, max } => {
+                                // fixed label width so every wait's slider starts at the same x.
+                                // two ends: the wait is picked between them each run
                                 ui::row_label(ui, label, 150.0);
-                                ui::slider_controls(ui, label, ms, 0.0..=500.0, 0, "ms", accent);
+                                ui::range_controls(ui, label, min, max, 0.0..=500.0, 0, "ms", accent);
+                            }
+                            Step::Spam { label, count, min, max } => {
+                                // count, then the gap between hits: "20 x 40-50 ms"
+                                let lw = ui::text_width(ui, label, ui::body(13.0)) + 4.0;
+                                ui::row_label(ui, label, lw);
+                                let mut c = *count as f32;
+                                if ui::num_box(ui, &mut c, 1.0..=macros::MAX_SPAM as f32, 0, 38.0, accent)
+                                    .on_hover_text("How many hits")
+                                    .changed()
+                                {
+                                    *count = c.round().clamp(1.0, macros::MAX_SPAM as f32) as u32;
+                                }
+                                sub(ui, "×");
+                                ui::range_controls(ui, label, min, max, 20.0..=macros::MAX_SPAM_GAP, 0, "ms", accent);
                             }
                             // custom-macro steps; presets never hold them
                             Step::Hotbar { .. } | Step::Key { .. } => {}
@@ -641,8 +822,8 @@ impl CitronApp {
         ui.add_space(6.0);
         ui::checkbox(ui, &mut m.only_ingame, "Only in Minecraft", "", accent);
 
-        if import {
-            self.import_hotbar();
+        if let Some(edition) = strip.import {
+            self.import_hotbar(edition);
         }
         if copy {
             let c = macros::copy_of(&self.macros[i], &self.macros);
@@ -689,11 +870,20 @@ impl CitronApp {
         });
         ui.add_space(14.0);
 
+        // a slot lights when a step switches to it; its name is whatever the user called it
         let used: Vec<Option<String>> = (1..=9u8)
-            .map(|s| m.steps.iter().any(|st| matches!(st, Step::Hotbar { slot } if *slot == s)).then(String::new))
+            .map(|s| {
+                m.steps
+                    .iter()
+                    .any(|st| matches!(st, Step::Hotbar { slot } if *slot == s))
+                    .then(|| macros::slot_name(m, s).unwrap_or("").to_string())
+            })
             .collect();
-        let (a, import) = hotbar_strip(ui, &hotbar, &used, rebind, note.as_deref(), accent);
-        arm = arm.or(a);
+        let strip = hotbar_strip(ui, &hotbar, &used, rebind, note.as_deref(), Some(&mut self.slot_edit), accent);
+        arm = arm.or(strip.arm);
+        if let Some((slot, name)) = &strip.rename {
+            macros::set_slot_name(m, *slot, name);
+        }
         ui.add_space(14.0);
 
         ui.horizontal(|ui| {
@@ -779,9 +969,24 @@ impl CitronApp {
                                             body(ui, "Use");
                                             sub(ui, "right click");
                                         }
-                                        Step::Wait { ms, .. } => {
+                                        Step::Wait { min, max, .. } => {
                                             ui::row_label(ui, "Wait", 46.0);
-                                            if ui::slider_controls(ui, "wait", ms, 0.0..=macros::MAX_WAIT, 0, "ms", accent) {
+                                            if ui::range_controls(ui, "wait", min, max, 0.0..=macros::MAX_WAIT, 0, "ms", accent) {
+                                                edited = true;
+                                            }
+                                        }
+                                        Step::Spam { count, min, max, .. } => {
+                                            ui::row_label(ui, "Spam", 38.0);
+                                            let mut c = *count as f32;
+                                            if ui::num_box(ui, &mut c, 1.0..=macros::MAX_SPAM as f32, 0, 38.0, accent)
+                                                .on_hover_text("How many hits")
+                                                .changed()
+                                            {
+                                                *count = c.round().clamp(1.0, macros::MAX_SPAM as f32) as u32;
+                                                edited = true;
+                                            }
+                                            sub(ui, "×");
+                                            if ui::range_controls(ui, "spam", min, max, 20.0..=macros::MAX_SPAM_GAP, 0, "ms", accent) {
                                                 edited = true;
                                             }
                                         }
@@ -821,7 +1026,8 @@ impl CitronApp {
                     ("+ Slot", Step::Hotbar { slot: 1 }),
                     ("+ Attack", Step::attack()),
                     ("+ Use", Step::use_item()),
-                    ("+ Wait", Step::wait(50.0)),
+                    ("+ Wait", Step::wait_range(60.0, 70.0)),
+                    ("+ Spam", Step::spam(10, 40.0, 60.0)),
                     ("+ Key", Step::Key { key: "F".into() }),
                 ] {
                     if ui::button(ui, name, false, LABEL).clicked() && !full {
@@ -858,7 +1064,12 @@ impl CitronApp {
                     ui.label(RichText::new(e).font(ui::body(12.0)).color(AMBER));
                 }
                 None => {
-                    ui.label(RichText::new("slot 1-9   attack   use   wait <ms>   key <name>   # comment").font(ui::mono(10.5)).color(SUB));
+                    ui.label(
+                        RichText::new("slot 1-9   attack   use   wait <ms|lo-hi>   spam <n> <ms|lo-hi>   key <name>   # comment")
+                            .font(ui::mono(10.5))
+                            .color(SUB),
+                    );
+                    sub(ui, "Steps with no wait between them go out together, in the same game tick. A wait counts from the press before it; 60-70 lands in the next tick.");
                 }
             }
         }
@@ -873,8 +1084,8 @@ impl CitronApp {
         self.macro_script_draft = draft.map(|t| (i, t));
         self.macro_script_err = err;
         self.macro_script_view = view == 1;
-        if import {
-            self.import_hotbar();
+        if let Some(edition) = strip.import {
+            self.import_hotbar(edition);
         }
         if delete {
             self.macros.remove(i);
@@ -891,19 +1102,24 @@ impl CitronApp {
         }
     }
 
-    /// read the hotbar keys from minecraft's options.txt, asking for the file if it isn't in the
-    /// usual place (other launchers keep their own .minecraft)
-    fn import_hotbar(&mut self) {
-        let path = macros::default_options_path()
-            .filter(|p| p.exists())
-            .or_else(|| {
-                rfd::FileDialog::new()
+    /// read the hotbar keys the game saved. every launcher keeps its own options.txt, so the newest
+    /// one with hotbar keys in it wins; with none found, the file is asked for.
+    fn import_hotbar(&mut self, edition: macros::Edition) {
+        let java = edition == macros::Edition::Java;
+        let found = macros::options_candidates(edition);
+        let (path, source) = match found.into_iter().next() {
+            Some((p, label)) => (p, label),
+            None => {
+                let picked = rfd::FileDialog::new()
                     .add_filter("Minecraft options", &["txt"])
-                    .set_title("Find your Minecraft options.txt")
-                    .pick_file()
-            });
-        let Some(path) = path else { return };
-        match macros::hotbar_from_options(&path) {
+                    .set_title(if java { "Find your Minecraft options.txt" } else { "Find Bedrock's options.txt" })
+                    .pick_file();
+                let Some(p) = picked else { return };
+                (p, String::new())
+            }
+        };
+        let keys = if java { macros::hotbar_from_options(&path) } else { macros::hotbar_from_bedrock(&path) };
+        match keys {
             Some(keys) => {
                 let mut got = 0;
                 for (slot, k) in self.hotbar.iter_mut().zip(keys) {
@@ -912,13 +1128,20 @@ impl CitronApp {
                         got += 1;
                     }
                 }
+                let from = if source.is_empty() { String::new() } else { format!(" from {source}") };
                 self.hotbar_note = Some(if got == 9 {
-                    "Imported all nine hotbar keys".into()
+                    format!("Imported all nine hotbar keys{from}")
                 } else {
-                    format!("Imported {got} of 9 keys; set the rest by clicking them")
+                    format!("Imported {got} of 9 keys{from}; set the rest by clicking them")
                 });
             }
-            None => self.hotbar_note = Some("No hotbar keys in that file".into()),
+            None => {
+                self.hotbar_note = Some(if java {
+                    "No Java hotbar keys in that file".into()
+                } else {
+                    "No Bedrock hotbar keys in that file".into()
+                })
+            }
         }
     }
 

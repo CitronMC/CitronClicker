@@ -25,7 +25,16 @@ pub enum Step {
     Slot { role: usize, label: String },
     Attack { label: String },
     Use { label: String },
-    Wait { label: String, ms: f32 },
+    /// wait somewhere between min and max ms, counted from the previous press
+    Wait {
+        label: String,
+        #[serde(alias = "ms")]
+        min: f32,
+        #[serde(default)]
+        max: f32,
+    },
+    /// a run of attacks: `count` presses, each min..max ms after the one before
+    Spam { label: String, count: u32, min: f32, max: f32 },
     /// press the hotbar key of slot 1-9 directly (custom macros)
     Hotbar { slot: u8 },
     /// press any key or mouse button by name
@@ -41,6 +50,7 @@ pub struct Macro {
     pub enabled: bool,
     pub key: String,
     pub only_ingame: bool,
+    /// presets: the slots the macro needs, by role. custom macros: names the user gave slots
     pub roles: Vec<Role>,
     pub steps: Vec<Step>,
     /// custom macros only: the script as the user wrote it, comments and all. visual edits rewrite
@@ -51,6 +61,12 @@ pub struct Macro {
 
 /// the longest wait a step may hold, in ms
 pub const MAX_WAIT: f32 = 2000.0;
+/// the most presses one spam step fires
+pub const MAX_SPAM: u32 = 100;
+/// the longest gap between two spam presses, in ms
+pub const MAX_SPAM_GAP: f32 = 500.0;
+/// the longest a slot name can be
+pub const MAX_SLOT_NAME: usize = 24;
 
 impl Step {
     pub fn attack() -> Self {
@@ -59,15 +75,43 @@ impl Step {
     pub fn use_item() -> Self {
         Step::Use { label: "Use".into() }
     }
-    pub fn wait(ms: f32) -> Self {
-        Step::Wait { label: "Wait".into(), ms }
+    pub fn wait_range(min: f32, max: f32) -> Self {
+        Step::Wait { label: "Wait".into(), min, max }
+    }
+    pub fn spam(count: u32, min: f32, max: f32) -> Self {
+        Step::Spam { label: "Spam".into(), count, min, max }
+    }
+}
+
+/// "50" or "50-80" (optionally with "ms"), as a sorted pair inside `top`
+fn parse_ms(arg: &str, top: f32) -> Option<(f32, f32)> {
+    let num = arg.trim().trim_end_matches("ms").trim();
+    let (a, b) = match num.split_once('-') {
+        Some((a, b)) => (a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?),
+        None => {
+            let v = num.parse::<f32>().ok()?;
+            (v, v)
+        }
+    };
+    if !a.is_finite() || !b.is_finite() || !(0.0..=top).contains(&a) || !(0.0..=top).contains(&b) {
+        return None;
+    }
+    Some((a.min(b), a.max(b)))
+}
+
+/// "50" or "50-80" for a script line
+fn fmt_ms(min: f32, max: f32) -> String {
+    if (min - max).abs() < 0.5 {
+        format!("{}", min.round() as i64)
+    } else {
+        format!("{}-{}", min.round() as i64, max.round() as i64)
     }
 }
 
 /// a new, empty custom macro with an id no other macro has
 pub fn new_custom(existing: &[Macro]) -> Macro {
     let n = (1..).find(|n| !existing.iter().any(|m| m.id == format!("custom-{n}"))).unwrap_or(1);
-    let steps = vec![Step::Hotbar { slot: 2 }, Step::attack(), Step::wait(50.0), Step::Hotbar { slot: 1 }];
+    let steps = vec![Step::Hotbar { slot: 2 }, Step::attack(), Step::wait_range(60.0, 70.0), Step::Hotbar { slot: 1 }];
     Macro {
         id: format!("custom-{n}"),
         name: format!("Macro {n}"),
@@ -94,8 +138,23 @@ pub fn copy_of(preset: &Macro, existing: &[Macro]) -> Macro {
             other => other.clone(),
         })
         .collect();
+    m.roles = preset.roles.clone();
     m.script = to_script(&m.steps);
     m
+}
+
+/// the name a custom macro gave a slot, if any
+pub fn slot_name(m: &Macro, slot: u8) -> Option<&str> {
+    m.roles.iter().find(|r| r.slot == slot).map(|r| r.name.as_str())
+}
+
+/// name a slot in a custom macro; an empty name forgets it
+pub fn set_slot_name(m: &mut Macro, slot: u8, name: &str) {
+    let name: String = name.trim().chars().take(MAX_SLOT_NAME).collect();
+    m.roles.retain(|r| r.slot != slot);
+    if !name.is_empty() {
+        m.roles.push(Role { name, slot });
+    }
 }
 
 /// the script form of a list of steps, one per line
@@ -107,7 +166,8 @@ pub fn to_script(steps: &[Step]) -> String {
             Step::Hotbar { slot } => format!("slot {slot}"),
             Step::Attack { .. } => "attack".into(),
             Step::Use { .. } => "use".into(),
-            Step::Wait { ms, .. } => format!("wait {}", ms.round() as i64),
+            Step::Wait { min, max, .. } => format!("wait {}", fmt_ms(*min, *max)),
+            Step::Spam { count, min, max, .. } => format!("spam {count} {}", fmt_ms(*min, *max)),
             Step::Key { key } => format!("key {key}"),
         };
         out.push_str(&line);
@@ -120,12 +180,17 @@ pub fn to_script(steps: &[Step]) -> String {
 /// reported with its number.
 ///
 /// ```text
-/// slot 2      switch to hotbar slot 2
-/// attack      left click
-/// use         right click
-/// wait 50     wait 50 ms
-/// key F       press any key: F, Space, Shift, Mouse 4, ...
+/// slot 2       switch to hotbar slot 2
+/// attack       left click
+/// use          right click
+/// wait 50      wait 50 ms, counted from the previous press
+/// wait 50-80   wait somewhere between 50 and 80 ms
+/// spam 20 40   20 attacks, 40 ms apart (or 40-60 for a random gap)
+/// key F        press any key: F, Space, Shift, Mouse 4, ...
 /// ```
+///
+/// steps with no wait between them go out together, in the same game tick, so `slot 2` followed by
+/// `attack` hits with slot 2's item the way a quick hand does.
 pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
     for (i, raw) in text.lines().enumerate() {
@@ -147,11 +212,29 @@ pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
             },
             "attack" | "hit" | "click" => no_arg(Step::attack())?,
             "use" | "rightclick" => no_arg(Step::use_item())?,
-            "wait" | "delay" | "sleep" => {
-                let num = arg.trim_end_matches("ms").trim();
-                match num.parse::<f32>() {
-                    Ok(ms) if ms.is_finite() && (0.0..=MAX_WAIT).contains(&ms) => Step::wait(ms),
-                    _ => return Err(format!("Line {n}: wait needs a time from 0 to {} ms", MAX_WAIT as i32)),
+            "wait" | "delay" | "sleep" => match parse_ms(arg, MAX_WAIT) {
+                Some((min, max)) => Step::wait_range(min, max),
+                None => {
+                    return Err(format!(
+                        "Line {n}: wait needs a time from 0 to {} ms, like wait 50 or wait 50-80",
+                        MAX_WAIT as i32
+                    ));
+                }
+            },
+            "spam" | "burst" => {
+                let (count, gap) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+                let count = match count.trim().parse::<u32>() {
+                    Ok(c) if (1..=MAX_SPAM).contains(&c) => c,
+                    _ => return Err(format!("Line {n}: spam needs a count from 1 to {MAX_SPAM}, like spam 20 40")),
+                };
+                match parse_ms(gap, MAX_SPAM_GAP) {
+                    Some((min, max)) => Step::spam(count, min, max),
+                    None => {
+                        return Err(format!(
+                            "Line {n}: spam needs a gap from 0 to {} ms after the count, like spam 20 40 or spam 20 40-60",
+                            MAX_SPAM_GAP as i32
+                        ));
+                    }
                 }
             }
             "key" | "press" => {
@@ -161,7 +244,7 @@ pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
                 let name = canonical_key(arg).ok_or_else(|| format!("Line {n}: unknown key \"{arg}\""))?;
                 Step::Key { key: name }
             }
-            _ => return Err(format!("Line {n}: unknown step \"{cmd}\". Use slot, attack, use, wait or key")),
+            _ => return Err(format!("Line {n}: unknown step \"{cmd}\". Use slot, attack, use, wait, spam or key")),
         };
         steps.push(step);
     }
@@ -202,7 +285,13 @@ fn use_(label: &str) -> Step {
     Step::Use { label: label.into() }
 }
 fn wait(label: &str, ms: f32) -> Step {
-    Step::Wait { label: label.into(), ms }
+    Step::Wait { label: label.into(), min: ms, max: ms }
+}
+fn wait_range(label: &str, min: f32, max: f32) -> Step {
+    Step::Wait { label: label.into(), min, max }
+}
+fn spam(label: &str, count: u32, min: f32, max: f32) -> Step {
+    Step::Spam { label: label.into(), count, min, max }
 }
 
 fn mk(id: &str, name: &str, group: Group, desc: &str, roles: &[(&str, u8)], steps: Vec<Step>) -> Macro {
@@ -240,20 +329,53 @@ fn swap(id: &str, name: &str, group: Group, desc: &str, item: &str, item_slot: u
 pub fn presets() -> Vec<Macro> {
     use Group::*;
     vec![
+        // the axe and its click go out together so the hit is the axe's, then the mace a game tick
+        // later: a blocked hit leaves the target on a zero-damage cooldown, so the mace lands in
+        // full. 50 ms is one tick; a little over it so the two never share one.
         mk(
             "stun",
             "Stun Slam",
             Combat,
-            "The axe knocks the shield down, then the mace lands on the open guard.",
+            "The axe knocks the shield down, then the mace lands on the open guard. Trigger it while you fall.",
             &[("Axe", 2), ("Mace", 3), ("Weapon", 1)],
             vec![
                 slot(0, "Switch to axe"),
                 attack("Attack"),
-                wait("Before the mace", 50.0),
+                wait_range("Before the mace", 60.0, 70.0),
                 slot(1, "Switch to mace"),
                 attack("Attack"),
                 wait("Before switching back", 100.0),
                 slot(2, "Back to weapon"),
+            ],
+        ),
+        mk(
+            "breaker",
+            "Shield Breaker",
+            Combat,
+            "The axe knocks the shield down, then your weapon hits before they can raise it again.",
+            &[("Axe", 2), ("Weapon", 1)],
+            vec![
+                slot(0, "Switch to axe"),
+                attack("Attack"),
+                wait_range("Before the hit", 60.0, 70.0),
+                slot(1, "Back to weapon"),
+                attack("Attack"),
+            ],
+        ),
+        // every blocked hit costs the shield 1 + the blocked damage in durability, even while the
+        // target is immune, and a blocked hit doesn't end the fall. hits spread over a dive wear it
+        // down, each harder than the last, until it breaks and the next one is a real smash.
+        mk(
+            "drain",
+            "Shield Drain",
+            Combat,
+            "Rains mace hits on a raised shield while you fall. Each blocked hit wears it down until it breaks.",
+            &[("Mace", 3), ("Weapon", 1)],
+            vec![
+                slot(0, "Switch to mace"),
+                spam("Hits on the shield", 20, 40.0, 50.0),
+                wait("Before switching back", 60.0),
+                slot(1, "Back to weapon"),
             ],
         ),
         swap(
@@ -337,8 +459,18 @@ pub fn merge(saved: &[Macro]) -> Vec<Macro> {
                 }
                 if s.steps.len() == p.steps.len() {
                     for (st, ss) in p.steps.iter_mut().zip(&s.steps) {
-                        if let (Step::Wait { ms, .. }, Step::Wait { ms: sm, .. }) = (st, ss) {
-                            *ms = sm.clamp(0.0, MAX_WAIT);
+                        match (st, ss) {
+                            (Step::Wait { min, max, .. }, Step::Wait { min: a, max: b, .. }) => {
+                                (*min, *max) = ms_pair(*a, *b, MAX_WAIT);
+                            }
+                            (
+                                Step::Spam { count, min, max, .. },
+                                Step::Spam { count: c, min: a, max: b, .. },
+                            ) => {
+                                *count = (*c).clamp(1, MAX_SPAM);
+                                (*min, *max) = ms_pair(*a, *b, MAX_SPAM_GAP);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -349,15 +481,33 @@ pub fn merge(saved: &[Macro]) -> Vec<Macro> {
         .collect()
 }
 
+/// a saved ms pair put back in range and in order. a config from before waits had a range has no
+/// max, which lands as 0: that means the same as min.
+fn ms_pair(a: f32, b: f32, top: f32) -> (f32, f32) {
+    let fix = |v: f32| if v.is_finite() { v.clamp(0.0, top) } else { 0.0 };
+    let (a, b) = (fix(a), fix(b));
+    if b < a { (a, a) } else { (a, b) }
+}
+
 /// a saved custom macro, with anything a hand-edited config could break put back in range
 fn sanitize_custom(m: &Macro) -> Macro {
     let mut m = m.clone();
-    m.roles.clear();
+    // slot names: one per slot, in range, not empty
+    let names = std::mem::take(&mut m.roles);
+    for r in names {
+        if (1..=9).contains(&r.slot) && slot_name(&m, r.slot).is_none() {
+            set_slot_name(&mut m, r.slot, &r.name);
+        }
+    }
     m.steps.retain(|s| !matches!(s, Step::Slot { .. }));
     for s in &mut m.steps {
         match s {
             Step::Hotbar { slot } => *slot = (*slot).clamp(1, 9),
-            Step::Wait { ms, .. } => *ms = if ms.is_finite() { ms.clamp(0.0, MAX_WAIT) } else { 0.0 },
+            Step::Wait { min, max, .. } => (*min, *max) = ms_pair(*min, *max, MAX_WAIT),
+            Step::Spam { count, min, max, .. } => {
+                *count = (*count).clamp(1, MAX_SPAM);
+                (*min, *max) = ms_pair(*min, *max, MAX_SPAM_GAP);
+            }
             _ => {}
         }
     }
@@ -388,9 +538,125 @@ pub fn hotbar_from_options(path: &std::path::Path) -> Option<[Option<String>; 9]
     any.then_some(out)
 }
 
-pub fn default_options_path() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(std::path::PathBuf::from(appdata).join(".minecraft").join("options.txt"))
+/// bedrock's options.txt (`keyboard_type_0_key.hotbar.1:49`): windows virtual-key codes, mouse
+/// buttons as small negatives
+pub fn hotbar_from_bedrock(path: &std::path::Path) -> Option<[Option<String>; 9]> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut out: [Option<String>; 9] = Default::default();
+    let mut any = false;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("keyboard_type_0_key.hotbar.") else { continue };
+        let Some((n, code)) = rest.split_once(':') else { continue };
+        let Ok(n) = n.trim().parse::<usize>() else { continue };
+        // a comma list binds several keys; the first is the one to press
+        let code = code.split(',').next().unwrap_or("").trim().parse::<i32>().ok();
+        if (1..=9).contains(&n) {
+            out[n - 1] = code.and_then(key_from_bedrock);
+            any = true;
+        }
+    }
+    any.then_some(out)
+}
+
+fn key_from_bedrock(code: i32) -> Option<String> {
+    Some(
+        match code {
+            -99 => "Left Click".into(),
+            -98 => "Right Click".into(),
+            -97 => "Middle Click".into(),
+            -95 => "Mouse 4".into(),
+            -94 => "Mouse 5".into(),
+            48..=57 | 65..=90 => char::from(code as u8).to_string(),
+            0x70..=0x87 => format!("F{}", code - 0x70 + 1),
+            32 => "Space".into(),
+            9 => "Tab".into(),
+            16 => "Shift".into(),
+            17 => "Ctrl".into(),
+            18 => "Alt".into(),
+            20 => "Caps Lock".into(),
+            45 => "Insert".into(),
+            _ => return None,
+        },
+    )
+}
+
+/// where the game keeps its keys: java launchers each have their own .minecraft
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Edition {
+    Java,
+    Bedrock,
+}
+
+/// every options.txt a launcher of this edition might have written, newest first, with the
+/// launcher's name. only files that hold hotbar keys count.
+pub fn options_candidates(edition: Edition) -> Vec<(std::path::PathBuf, String)> {
+    use std::path::PathBuf;
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let (appdata, local, home) = (var("APPDATA"), var("LOCALAPPDATA"), var("USERPROFILE"));
+    let mut found: Vec<(PathBuf, String, std::time::SystemTime)> = Vec::new();
+    // (base, path pattern with one `*` level at most, label)
+    let mut probe = |base: &Option<PathBuf>, parts: &[&str], label: &str| {
+        let Some(base) = base else { return };
+        let mut dirs = vec![base.clone()];
+        for part in parts {
+            let mut next = Vec::new();
+            for d in &dirs {
+                if *part == "*" {
+                    if let Ok(rd) = std::fs::read_dir(d) {
+                        next.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+                    }
+                } else {
+                    next.push(d.join(part));
+                }
+            }
+            dirs = next;
+        }
+        for p in dirs {
+            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            let Ok(modified) = meta.modified() else { continue };
+            let has_keys = match edition {
+                Edition::Java => hotbar_from_options(&p).is_some(),
+                Edition::Bedrock => hotbar_from_bedrock(&p).is_some(),
+            };
+            if has_keys {
+                found.push((p, label.to_string(), modified));
+            }
+        }
+    };
+    match edition {
+        Edition::Java => {
+            probe(&appdata, &[".minecraft", "options.txt"], "Minecraft Launcher");
+            probe(&appdata, &["Polyfrost", "OneClient", ".minecraft", "options.txt"], "OneClient");
+            probe(&appdata, &["Polyfrost", "OneClient", "clusters", "*", "options.txt"], "OneClient");
+            probe(&appdata, &["PrismLauncher", "instances", "*", ".minecraft", "options.txt"], "Prism Launcher");
+            probe(&appdata, &["PrismLauncher", "instances", "*", "minecraft", "options.txt"], "Prism Launcher");
+            probe(&appdata, &["PolyMC", "instances", "*", ".minecraft", "options.txt"], "PolyMC");
+            probe(&appdata, &["ModrinthApp", "profiles", "*", "options.txt"], "Modrinth");
+            probe(&appdata, &["com.modrinth.theseus", "profiles", "*", "options.txt"], "Modrinth");
+            probe(&appdata, &["ATLauncher", "instances", "*", ".minecraft", "options.txt"], "ATLauncher");
+            probe(&appdata, &["gdlauncher_next", "instances", "*", "options.txt"], "GDLauncher");
+            probe(&appdata, &[".tlauncher", "legacy", "Minecraft", "game", "options.txt"], "TLauncher");
+            probe(&appdata, &[".feather", "options.txt"], "Feather");
+            probe(&home, &["curseforge", "minecraft", "Instances", "*", "options.txt"], "CurseForge");
+            probe(&home, &[".lunarclient", "profiles", "*", "*", "options.txt"], "Lunar Client");
+            probe(&home, &["MultiMC", "instances", "*", ".minecraft", "options.txt"], "MultiMC");
+        }
+        Edition::Bedrock => {
+            probe(&appdata, &["Minecraft Bedrock", "Users", "*", "games", "com.mojang", "minecraftpe", "options.txt"], "Bedrock");
+            probe(
+                &local,
+                &["Packages", "Microsoft.MinecraftUWP_8wekyb3d8bbwe", "LocalState", "games", "com.mojang", "minecraftpe", "options.txt"],
+                "Bedrock",
+            );
+            probe(
+                &local,
+                &["Packages", "Microsoft.MinecraftWindowsBeta_8wekyb3d8bbwe", "LocalState", "games", "com.mojang", "minecraftpe", "options.txt"],
+                "Bedrock Preview",
+            );
+        }
+    }
+    found.sort_by(|a, b| b.2.cmp(&a.2));
+    found.into_iter().map(|(p, l, _)| (p, l)).collect()
 }
 
 /// minecraft's key id to the names the rest of the app binds by
@@ -456,11 +722,31 @@ mod tests {
     }
 
     #[test]
+    fn reads_bedrock_hotbar_keys() {
+        let dir = std::env::temp_dir().join("citron_bedrock_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("options.txt");
+        std::fs::write(
+            &p,
+            "gfx_hotbarScale:1\nkeyboard_type_0_key.hotbar.1:49\nkeyboard_type_0_key.hotbar.2:82\n\
+             keyboard_type_0_key.hotbar.3:-95\nkeyboard_type_0_key.hotbar.4:116,52\nkeyboard_type_0_key.hotbar.5:0\n",
+        )
+        .unwrap();
+        let hb = hotbar_from_bedrock(&p).unwrap();
+        assert_eq!(hb[0].as_deref(), Some("1"));
+        assert_eq!(hb[1].as_deref(), Some("R"));
+        assert_eq!(hb[2].as_deref(), Some("Mouse 4"));
+        assert_eq!(hb[3].as_deref(), Some("F5"), "the first of a comma list");
+        assert_eq!(hb[4], None, "0 is unbound");
+        assert!(hotbar_from_options(&p).is_none(), "a bedrock file isn't a java one");
+    }
+
+    #[test]
     fn script_round_trips_and_reports_bad_lines() {
         let s = "# stun slam\nslot 2\nATTACK\nwait 50ms\nslot 3  // mace\nhit\nkey space\nkey mouse 4\nuse\n";
         let steps = parse_script(s).unwrap();
         assert_eq!(steps.len(), 8);
-        assert!(matches!(steps[2], Step::Wait { ms, .. } if ms == 50.0));
+        assert!(matches!(steps[2], Step::Wait { min, max, .. } if min == 50.0 && max == 50.0));
         assert!(matches!(&steps[5], Step::Key { key } if key == "Space"));
         assert!(matches!(&steps[6], Step::Key { key } if key == "Mouse 4"));
         assert_eq!(parse_script(&to_script(&steps)).unwrap(), steps);
@@ -471,20 +757,49 @@ mod tests {
         assert!(parse_script("wait 99999").is_err());
         assert!(parse_script("attack now").is_err());
         assert_eq!(parse_script("\n  # only a comment\n").unwrap(), vec![]);
+
+        // ranges and spam
+        let steps = parse_script("wait 80-50ms\nspam 20 40\nburst 3 40-60ms").unwrap();
+        assert!(matches!(steps[0], Step::Wait { min, max, .. } if min == 50.0 && max == 80.0), "sorted");
+        assert!(matches!(steps[1], Step::Spam { count: 20, min, max, .. } if min == 40.0 && max == 40.0));
+        assert!(matches!(steps[2], Step::Spam { count: 3, min, max, .. } if min == 40.0 && max == 60.0));
+        assert_eq!(to_script(&steps), "wait 50-80\nspam 20 40\nspam 3 40-60\n");
+        assert_eq!(parse_script(&to_script(&steps)).unwrap(), steps);
+        assert!(parse_script("spam 0 40").is_err());
+        assert!(parse_script("spam 20").is_err());
+        assert!(parse_script("spam 20 9999").is_err());
+    }
+
+    #[test]
+    fn slot_names_are_per_slot_and_bounded() {
+        let mut m = new_custom(&[]);
+        set_slot_name(&mut m, 4, "  Webs ");
+        set_slot_name(&mut m, 4, "Cobwebs");
+        set_slot_name(&mut m, 5, &"x".repeat(60));
+        assert_eq!(slot_name(&m, 4), Some("Cobwebs"), "renaming replaces");
+        assert_eq!(slot_name(&m, 5).map(|n| n.len()), Some(MAX_SLOT_NAME));
+        set_slot_name(&mut m, 4, "   ");
+        assert_eq!(slot_name(&m, 4), None, "an empty name forgets the slot");
+        // a hand-edited config with a duplicate and an out-of-range slot
+        m.roles.push(Role { name: "dupe".into(), slot: 5 });
+        m.roles.push(Role { name: "nope".into(), slot: 12 });
+        let clean = sanitize_custom(&m);
+        assert_eq!(clean.roles.len(), 1);
+        assert_eq!(slot_name(&clean, 5).map(|n| n.len()), Some(MAX_SLOT_NAME), "the first name wins");
     }
 
     #[test]
     fn customs_survive_merge_and_get_cleaned() {
         let mut c = new_custom(&presets());
         c.steps.push(Step::Hotbar { slot: 42 });
-        c.steps.push(Step::wait(f32::NAN));
+        c.steps.push(Step::wait_range(f32::NAN, f32::NAN));
         c.script = "nonsense".into();
         let mut saved = presets();
         saved.push(c);
         let m = merge(&saved);
         let back = m.iter().find(|m| m.group == Group::Custom).expect("custom kept");
         assert!(back.steps.iter().any(|s| matches!(s, Step::Hotbar { slot: 9 })));
-        assert!(back.steps.iter().any(|s| matches!(s, Step::Wait { ms, .. } if *ms == 0.0)));
+        assert!(back.steps.iter().any(|s| matches!(s, Step::Wait { min, max, .. } if *min == 0.0 && *max == 0.0)));
         assert_eq!(parse_script(&back.script).unwrap(), back.steps, "script rebuilt to match");
         assert_eq!(m.len(), presets().len() + 1);
     }
@@ -496,14 +811,47 @@ mod tests {
         saved[0].key = "R".into();
         saved[0].roles[0].slot = 7;
         saved[0].name = "renamed".into();
-        if let Step::Wait { ms, .. } = &mut saved[0].steps[2] {
-            *ms = 80.0;
+        if let Step::Wait { min, max, .. } = &mut saved[0].steps[2] {
+            *min = 80.0;
+            *max = 0.0; // a config from before waits had a range
+        }
+        let drain = saved.iter().position(|m| m.id == "drain").unwrap();
+        if let Step::Spam { count, min, max, .. } = &mut saved[drain].steps[1] {
+            *count = 500;
+            *min = 30.0;
+            *max = 35.0;
         }
         let m = merge(&saved);
         assert!(m[0].enabled);
         assert_eq!(m[0].key, "R");
         assert_eq!(m[0].roles[0].slot, 7);
         assert_eq!(m[0].name, "Stun Slam");
-        assert!(matches!(m[0].steps[2], Step::Wait { ms, .. } if ms == 80.0));
+        assert!(matches!(m[0].steps[2], Step::Wait { min, max, .. } if min == 80.0 && max == 80.0));
+        assert!(matches!(m[drain].steps[1], Step::Spam { count, min, max, .. } if count == MAX_SPAM && min == 30.0 && max == 35.0));
+    }
+
+    #[test]
+    fn a_config_saved_before_ranged_waits_still_loads() {
+        // eframe stores the config as ron; a wait used to be a single `ms`
+        let old: Step = ron::from_str(r#"Wait(label:"Before the mace",ms:50.0)"#).unwrap();
+        assert_eq!(old, Step::Wait { label: "Before the mace".into(), min: 50.0, max: 0.0 });
+        let mut saved = presets();
+        saved[0].steps[2] = old;
+        let m = merge(&saved);
+        assert!(matches!(m[0].steps[2], Step::Wait { min, max, .. } if min == 50.0 && max == 50.0), "a lone ms becomes a fixed wait");
+        let mut c = new_custom(&[]);
+        c.steps = vec![ron::from_str(r#"Wait(label:"Wait",ms:80.0)"#).unwrap()];
+        let m = merge(&[c]);
+        let back = m.iter().find(|m| m.group == Group::Custom).unwrap();
+        assert!(matches!(back.steps[0], Step::Wait { min, max, .. } if min == 80.0 && max == 80.0));
+    }
+
+    #[test]
+    fn copying_a_preset_keeps_its_slot_names() {
+        let p = presets();
+        let c = copy_of(&p[0], &p);
+        assert_eq!(slot_name(&c, 2), Some("Axe"));
+        assert_eq!(slot_name(&c, 3), Some("Mace"));
+        assert!(c.steps.iter().any(|s| matches!(s, Step::Hotbar { slot: 3 })));
     }
 }

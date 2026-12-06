@@ -171,7 +171,7 @@ pub fn card_fill<R>(ui: &mut Ui, pad: Vec2, add: impl FnOnce(&mut Ui) -> R) -> R
 }
 
 /// style a text box: sunken well, hairline edge that lights up with the accent while you type
-fn field_style(ui: &mut Ui, accent: Color32) {
+pub fn field_style(ui: &mut Ui, accent: Color32) {
     let s = ui.style_mut();
     s.visuals.extreme_bg_color = WELL;
     for (w, st) in [
@@ -470,35 +470,71 @@ pub fn range_row(
     unit: &str,
     accent: Color32,
 ) -> bool {
-    let step = 10f32.powi(-(decimals as i32));
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.set_height(42.0);
         ui.spacing_mut().item_spacing.x = 10.0;
         row_label(ui, label, label_w);
-        let box_w = 56.0;
-        let gap = ui.spacing().item_spacing.x;
-        let dash = text_width(ui, "–", mono(12.0));
-        let fixed = if unit.is_empty() {
-            box_w * 2.0 + dash + 3.0 * gap
-        } else {
-            box_w * 2.0 + dash + text_width(ui, unit, body(12.0)) + 4.0 * gap
-        };
-        ui.allocate_ui(Vec2::new((ui.available_width() - fixed).max(40.0), 22.0), |ui| {
-            changed |= track(ui, label, Some(lo), hi, range.clone(), step, accent).changed();
-        });
-        let (r_lo, r_hi) = (*range.start()..=*hi, *lo..=*range.end());
-        changed |= num_box(ui, lo, r_lo, decimals, box_w, accent).changed();
-        ui.label(egui::RichText::new("–").font(mono(12.0)).color(SUB));
-        changed |= num_box(ui, hi, r_hi, decimals, box_w, accent).changed();
-        if !unit.is_empty() {
-            ui.label(egui::RichText::new(unit).font(body(12.0)).color(SUB));
-        }
+        changed = range_controls(ui, label, lo, hi, range, decimals, unit, accent);
     });
+    changed
+}
+
+/// the two-thumb slider, a box for each end and the unit, filling what's left of the row. the
+/// ends meet when both sit on the same value: that's a fixed delay, no randomness.
+pub fn range_controls(
+    ui: &mut Ui,
+    id: &str,
+    lo: &mut f32,
+    hi: &mut f32,
+    range: RangeInclusive<f32>,
+    decimals: usize,
+    unit: &str,
+    accent: Color32,
+) -> bool {
+    let step = 10f32.powi(-(decimals as i32));
+    let mut changed = false;
+    // narrower boxes in a crowded row (a count sits before the range), so the track keeps room
+    let box_w = if ui.available_width() < 300.0 { 46.0 } else { 56.0 };
+    let gap = ui.spacing().item_spacing.x;
+    let dash = text_width(ui, "–", mono(12.0));
+    let fixed = if unit.is_empty() {
+        box_w * 2.0 + dash + 3.0 * gap
+    } else {
+        box_w * 2.0 + dash + text_width(ui, unit, body(12.0)) + 4.0 * gap
+    };
+    ui.allocate_ui(Vec2::new((ui.available_width() - fixed).max(40.0), 22.0), |ui| {
+        changed |= track(ui, id, Some(lo), hi, range.clone(), step, accent).changed();
+    });
+    let (r_lo, r_hi) = (*range.start()..=*hi, *lo..=*range.end());
+    changed |= num_box(ui, lo, r_lo, decimals, box_w, accent).changed();
+    ui.label(egui::RichText::new("–").font(mono(12.0)).color(SUB));
+    changed |= num_box(ui, hi, r_hi, decimals, box_w, accent).changed();
+    if !unit.is_empty() {
+        ui.label(egui::RichText::new(unit).font(body(12.0)).color(SUB));
+    }
     if *lo > *hi {
         std::mem::swap(lo, hi);
     }
     changed
+}
+
+/// `s` cut to fit in `max_w`, with an ellipsis when something had to go
+pub fn ellipsize(ui: &Ui, s: &str, font: FontId, max_w: f32) -> String {
+    if text_width(ui, s, font.clone()) <= max_w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut n = chars.len();
+    while n > 0 {
+        n -= 1;
+        let cut: String = chars[..n].iter().collect::<String>().trim_end().to_string();
+        let shown = format!("{cut}…");
+        if text_width(ui, &shown, font.clone()) <= max_w {
+            return shown;
+        }
+    }
+    "…".into()
 }
 
 /// fixed-width row label; an empty label takes no space, so a row can be just the control

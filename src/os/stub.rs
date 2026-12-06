@@ -18,8 +18,18 @@ pub fn physical_button_held(_is_left: bool) -> bool {
 pub fn click_down(_is_left: bool) {}
 pub fn click_up(_is_left: bool) {}
 pub fn jitter_move(_dx: i32, _dy: i32) {}
-pub fn key_down(_vk: i32) {}
-pub fn key_up(_vk: i32) {}
+pub fn press_many(_vks: &[i32]) {}
+pub fn release_many(_vks: &[i32]) {}
+pub fn button_down(_is_left: bool) -> bool {
+    false
+}
+pub fn set_wheel_block(_block: bool) {}
+pub fn take_wheel() -> i32 {
+    0
+}
+pub fn minecraft_label() -> Option<String> {
+    None
+}
 pub fn cursor_visible() -> bool {
     false
 }
@@ -27,9 +37,6 @@ pub fn key_held(_vk: i32) -> bool {
     false
 }
 pub fn is_minecraft_active() -> bool {
-    false
-}
-pub fn is_minecraft_running() -> bool {
     false
 }
 pub fn any_window_focused() -> bool {
