@@ -18,6 +18,8 @@ pub fn physical_button_held(_is_left: bool) -> bool {
 pub fn click_down(_is_left: bool) {}
 pub fn click_up(_is_left: bool) {}
 pub fn jitter_move(_dx: i32, _dy: i32) {}
+pub fn key_down(_vk: i32) {}
+pub fn key_up(_vk: i32) {}
 pub fn cursor_visible() -> bool {
     false
 }

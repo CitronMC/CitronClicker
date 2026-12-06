@@ -17,8 +17,10 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, CallNextHookEx, DispatchMessageW, EnumWindows, FindWindowW,
@@ -170,6 +172,65 @@ pub fn jitter_move(dx: i32, dy: i32) {
     send_mouse(MOUSEEVENTF_MOVE, dx, dy);
 }
 
+/// press a key for a macro. sent by scancode, so it lands on the same physical key whatever the
+/// keyboard layout. mouse-button binds go out as mouse events.
+pub fn key_down(vk: i32) {
+    send_key(vk, false);
+}
+
+pub fn key_up(vk: i32) {
+    send_key(vk, true);
+}
+
+fn send_key(vk: i32, up: bool) {
+    let input = match vk {
+        0 => return,
+        0x01 | 0x02 | 0x04 | 0x05 | 0x06 => {
+            let (down_f, up_f, data) = match vk {
+                0x01 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                0x02 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                0x04 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                0x05 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+                _ => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+            };
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: data,
+                        dwFlags: if up { up_f } else { down_f },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }
+        }
+        _ => {
+            let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+            let mut flags = KEYEVENTF_SCANCODE;
+            // insert/delete/home/end/page/arrow keys live on the extended scancode page
+            if matches!(vk, 0x21..=0x28 | 0x2D | 0x2E) {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: 0, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                },
+            }
+        }
+    };
+    let _g = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 pub fn cursor_visible() -> bool {
     unsafe {
         let mut ci: CURSORINFO = std::mem::zeroed();
@@ -217,7 +278,7 @@ pub fn acquire_single_instance() -> bool {
 
 /// best effort: surface an already-running instance's window (e.g. when it's minimized or in tray)
 pub fn focus_existing_window() {
-    let title: Vec<u16> = "Citron v2\0".encode_utf16().collect();
+    let title: Vec<u16> = "Citron\0".encode_utf16().collect();
     unsafe {
         let hwnd = FindWindowW(ptr::null(), title.as_ptr());
         if !hwnd.is_null() {
@@ -228,7 +289,7 @@ pub fn focus_existing_window() {
 }
 
 fn self_hwnd() -> HWND {
-    let title: Vec<u16> = "Citron v2\0".encode_utf16().collect();
+    let title: Vec<u16> = "Citron\0".encode_utf16().collect();
     unsafe { FindWindowW(ptr::null(), title.as_ptr()) }
 }
 
@@ -272,8 +333,9 @@ pub fn set_taskbar_hidden(hidden: bool) {
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "Citron v2";
-const RUN_NAME_LEGACY: &str = "Citron Clicker Premium"; // pre-rename entry, cleaned up below
+const RUN_NAME: &str = "Citron";
+// entries from earlier names, cleaned up below so an old autostart can't point at a dead exe
+const RUN_NAMES_LEGACY: [&str; 2] = ["Citron v2", "Citron Clicker Premium"];
 
 /// add/remove the per-user run key entry so it launches at login
 pub fn set_autostart(enabled: bool) {
@@ -283,8 +345,9 @@ pub fn set_autostart(enabled: bool) {
         Ok((k, _)) => k,
         Err(_) => return,
     };
-    // drop the old-named entry so a pre-rename autostart can't point at a dead exe
-    let _ = run.delete_value(RUN_NAME_LEGACY);
+    for old in RUN_NAMES_LEGACY {
+        let _ = run.delete_value(old);
+    }
     if enabled {
         if let Ok(exe) = std::env::current_exe() {
             let _ = run.set_value(RUN_NAME, &format!("\"{}\"", exe.display()));

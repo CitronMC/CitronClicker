@@ -74,6 +74,24 @@ pub struct BlockHitSnap {
     pub hotkey_vk: i32,
 }
 
+/// one step of a macro, already resolved to keys: the ui turns "switch to the axe" into the vk of
+/// whatever key that hotbar slot is bound to
+#[derive(Clone, PartialEq)]
+pub enum MacroStep {
+    Key(i32),
+    Attack,
+    Use,
+    Wait(f32),
+}
+
+#[derive(Clone, PartialEq)]
+pub struct MacroSnap {
+    pub enabled: bool,
+    pub trigger_vk: i32,
+    pub only_ingame: bool,
+    pub steps: Vec<MacroStep>,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct EngineConfig {
     pub left: ClickerSnap,
@@ -81,6 +99,7 @@ pub struct EngineConfig {
     pub panic_vk: i32,
     pub taskbar_vk: i32,
     pub blockhit: BlockHitSnap,
+    pub macros: Vec<MacroSnap>,
     pub audio: AudioConfig,
 }
 
@@ -144,6 +163,11 @@ impl EngineHandle {
             let s = signals.clone();
             let c = config.clone();
             joins.push(thread::spawn(move || blockhit_loop(s, c)));
+        }
+        {
+            let s = signals.clone();
+            let c = config.clone();
+            joins.push(thread::spawn(move || macro_loop(s, c)));
         }
 
         EngineHandle {
@@ -531,6 +555,76 @@ fn blockhit_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
     }
     if blocking {
         os::click_up(false); // never leave the block stuck down
+    }
+}
+
+// macros: a trigger press runs the steps once, in order. one runs at a time on this thread, and a
+// panic, a capture or the engine stopping cuts it off between steps. key and click holds are
+// short and slightly random so the presses don't land on an exact beat.
+fn macro_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
+    let mut rng = Rng::seeded(0x3AC0);
+    let mut was: Vec<bool> = Vec::new();
+    while sig.running.load(Ordering::Relaxed) {
+        let macros = { lock_cfg(&cfg).macros.clone() };
+        // a held trigger needs a release before it counts, also right after startup or a rebind
+        was.resize(macros.len(), true);
+        if sig.capturing.load(Ordering::Relaxed) {
+            was.iter_mut().for_each(|w| *w = true);
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        for (i, m) in macros.iter().enumerate() {
+            let held = m.trigger_vk != 0 && os::key_held(m.trigger_vk);
+            let pressed = held && !was[i];
+            was[i] = held;
+            if !pressed || !m.enabled || sig.panic.load(Ordering::Relaxed) || os::foreground_is_self() {
+                continue;
+            }
+            let focus_ok = if m.only_ingame {
+                sig.mc_focused.load(Ordering::Relaxed)
+            } else {
+                sig.any_focused.load(Ordering::Relaxed)
+            };
+            if focus_ok {
+                run_macro(&m.steps, &sig, &mut rng);
+            }
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn run_macro(steps: &[MacroStep], sig: &EngineSignals, rng: &mut Rng) {
+    let alive = || {
+        sig.running.load(Ordering::Relaxed)
+            && !sig.panic.load(Ordering::Relaxed)
+            && !sig.capturing.load(Ordering::Relaxed)
+    };
+    for step in steps {
+        if !alive() {
+            return;
+        }
+        match step {
+            MacroStep::Key(vk) => {
+                os::key_down(*vk);
+                thread::sleep(Duration::from_millis(rng.range(12, 24) as u64));
+                os::key_up(*vk);
+            }
+            MacroStep::Attack | MacroStep::Use => {
+                let left = matches!(step, MacroStep::Attack);
+                os::click_down(left);
+                thread::sleep(Duration::from_millis(rng.range(14, 28) as u64));
+                os::click_up(left);
+            }
+            MacroStep::Wait(ms) => {
+                let until = Instant::now() + dur_ms(*ms as f64);
+                while Instant::now() < until {
+                    if !alive() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
     }
 }
 

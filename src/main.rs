@@ -1,60 +1,36 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, Vec2,
-};
+use egui::{Color32, CornerRadius, Stroke, StrokeKind};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 mod audio;
 mod engine;
+mod macros;
 mod os;
+mod screens;
 mod tray;
+mod ui;
 mod update;
 
-use engine::{ClickerSnap, EngineConfig, EngineHandle, ToggleReq};
+use engine::{ClickerSnap, EngineConfig, EngineHandle, MacroSnap, MacroStep, ToggleReq};
+use ui::tok;
 
-const BG: Color32 = Color32::from_rgb(10, 13, 8);
-const PANEL: Color32 = Color32::from_rgb(20, 25, 15);
-const PANEL2: Color32 = Color32::from_rgb(30, 36, 22);
-const LINE: Color32 = Color32::from_rgb(38, 45, 29);
-const WIN_BORDER: Color32 = Color32::from_rgb(52, 61, 37);
-const TRACK: Color32 = Color32::from_rgb(42, 47, 36);
-const TXT: Color32 = Color32::from_rgb(238, 243, 230);
-const MUT: Color32 = Color32::from_rgb(140, 148, 136);
-const KNOB_OFF: Color32 = Color32::from_rgb(207, 212, 198);
-const LOGO_H: f32 = 30.0; // title-bar logo height in points
 const BTC_ADDR: &str = "bc1q0gvnvrr0a64kpxylwgqkvlp5gt4c48jqxy9jy2";
+const WIN_W: f32 = 720.0;
+const WIN_H: f32 = 640.0;
 
 mod ic {
-    pub const MOUSE: char = '\u{e28e}';
-    pub const VOLUME: char = '\u{e1ab}';
-    pub const SETTINGS: char = '\u{e154}';
     pub const MINUS: char = '\u{e11c}';
     pub const CLOSE: char = '\u{e1b2}';
-    pub const PAUSE: char = '\u{e12e}';
-    pub const KEYBOARD: char = '\u{e284}';
-    pub const EYE_OFF: char = '\u{e0bb}';
-    pub const SPARKLES: char = '\u{e412}';
-    pub const ACTIVITY: char = '\u{e038}';
-    pub const GAMEPAD: char = '\u{e0df}';
-    pub const UPLOAD: char = '\u{e19e}';
-    pub const SLIDERS: char = '\u{e29a}';
-    pub const SPLIT: char = '\u{e440}';
-    pub const WAVEFORM: char = '\u{e55b}';
-    pub const PLAY: char = '\u{e13c}';
-    pub const PALETTE: char = '\u{e1dd}';
     pub const POWER: char = '\u{e140}';
     pub const TRAY: char = '\u{e42c}';
-    pub const ZAP: char = '\u{e1b4}';
-    pub const REFRESH: char = '\u{e145}';
-    pub const CHART: char = '\u{e2a2}';
-    pub const DISC: char = '\u{e494}';
-    pub const SHIELD: char = '\u{e158}';
-    pub const PRIME: char = '\u{e120}';
+    pub const PLUS: char = '\u{e13d}';
+    pub const UP: char = '\u{e070}';
+    pub const DOWN: char = '\u{e06d}';
+    pub const TRASH: char = '\u{e18e}';
 }
 
 /// panics are invisible in a windows-subsystem build: there's no console, so a crash just makes the
@@ -77,14 +53,7 @@ fn install_crash_log() {
             .map(|l| format!("{}:{}", l.file(), l.line()))
             .unwrap_or_else(|| "unknown".into());
         let text = format!(
-            "
-=== citron v{} panic (unix {}) ===
-thread: {}
-message: {}
-at: {}
-backtrace:
-{}
-",
+            "\n=== citron v{} panic (unix {}) ===\nthread: {}\nmessage: {}\nat: {}\nbacktrace:\n{}\n",
             env!("CARGO_PKG_VERSION"),
             secs,
             std::thread::current().name().unwrap_or("unnamed"),
@@ -111,17 +80,14 @@ fn append_log(text: &str) {
 }
 
 fn log_event(what: &str) {
+    if preview() {
+        return;
+    }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    append_log(&format!(
-        "citron v{} [unix {}] {}
-",
-        env!("CARGO_PKG_VERSION"),
-        secs,
-        what
-    ));
+    append_log(&format!("citron v{} [unix {}] {}\n", env!("CARGO_PKG_VERSION"), secs, what));
 }
 
 /// in order of reliability. appdata first: a downloads folder can be covered by controlled folder
@@ -173,16 +139,24 @@ fn take_previous_crash() -> Option<String> {
     }
     let _ = std::fs::remove_file(&flag);
     let found = crash_log_paths().into_iter().find(|p| p.exists());
-    let text = found
+    let all = found
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
+    // only the previous run counts: this run has already logged its own start, so that run sits
+    // between the last two start markers. an old panic further up must not colour this report.
+    let starts: Vec<usize> = all.match_indices("] session start").map(|(i, _)| i).collect();
+    let text = match starts.len() {
+        0 => all.as_str(),
+        1 => &all[..starts[0]],
+        n => &all[starts[n - 2]..starts[n - 1]],
+    };
     // sliced by chars so a byte offset can't split a codepoint
     let tail: String = {
         let c: Vec<char> = text.chars().collect();
         c[c.len().saturating_sub(700)..].iter().collect()
     };
-    let lead = if text.contains("panic") {
+    let lead = if text.contains("panic (unix") {
         "Citron crashed on the last run."
     } else {
         "Citron closed last run without shutting down cleanly, and recorded no panic. That usually points at a graphics driver or a screen recording overlay."
@@ -190,11 +164,7 @@ fn take_previous_crash() -> Option<String> {
     let where_ = found
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(none)".into());
-    Some(format!("{lead}
-
-Log: {where_}
-
-{tail}"))
+    Some(format!("{lead}\n\nLog: {where_}\n\n{tail}"))
 }
 
 #[cfg(test)]
@@ -209,6 +179,8 @@ mod bind_tests {
         assert!(!is_primary_click("Middle Click"));
         assert!(binds_action(RebindTarget::Panic));
         assert!(binds_action(RebindTarget::Taskbar));
+        assert!(binds_action(RebindTarget::Macro(0)));
+        assert!(binds_action(RebindTarget::MacroStep(0, 0)));
         assert!(binds_action(RebindTarget::Clicker { is_left: true, slot: BindSlot::Hotkey }));
         assert!(!binds_action(RebindTarget::Clicker { is_left: false, slot: BindSlot::Trigger }));
         assert!(!binds_action(RebindTarget::Clicker { is_left: true, slot: BindSlot::Suspend }));
@@ -234,41 +206,65 @@ mod crash_log_tests {
     }
 }
 
+/// `--preview`: a throwaway run for screenshots and testing. it ignores the single-instance lock,
+/// never saves the config, and writes no session markers, so it can't disturb a real session that's
+/// open at the same time.
+static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn preview() -> bool {
+    PREVIEW.load(Ordering::Relaxed)
+}
+
 fn main() -> eframe::Result {
     install_crash_log();
+    PREVIEW.store(std::env::args().any(|a| a == "--preview"), Ordering::Relaxed);
     log_event("session start");
-    let _ = PREV_CRASH.set(take_previous_crash());
-    // single instance only. if one's already running, focus it and bail
-    if !os::acquire_single_instance() {
-        log_event("exit: another instance already running");
-        os::focus_existing_window();
-        return Ok(());
+    if !preview() {
+        let _ = PREV_CRASH.set(take_previous_crash());
+        // single instance only. if one's already running, focus it and bail. after "restart to
+        // update" the old instance is still shutting down for a moment, so that launch waits for
+        // the lock instead of giving up at once.
+        let relaunch = std::env::args().any(|a| a == "--relaunch");
+        let mut got = os::acquire_single_instance();
+        for _ in 0..100 {
+            if got || !relaunch {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            got = os::acquire_single_instance();
+        }
+        if !got {
+            log_event("exit: another instance already running");
+            os::focus_existing_window();
+            return Ok(());
+        }
+        set_running_flag(true);
     }
-    set_running_flag(true);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([720.0, 800.0])
+            .with_inner_size([WIN_W, WIN_H])
             .with_decorations(false)
             .with_transparent(true)
-            .with_resizable(false)
+            .with_resizable(true)
             .with_icon(Arc::new(load_icon())),
         // eframe always loads persisted geometry (persist_window only gates saving), so force
-        // the size in window_builder: it runs last and overrides the restored geometry.
+        // the size in window_builder: it runs last and overrides the restored geometry. it opens
+        // at the default size and can grow from there with the grip, never shrink below it.
         persist_window: false,
         window_builder: Some(Box::new(|vb| {
-            vb.with_inner_size([720.0, 800.0])
-                .with_min_inner_size([720.0, 800.0])
-                .with_max_inner_size([720.0, 800.0])
+            vb.with_inner_size([WIN_W, WIN_H]).with_min_inner_size([WIN_W, WIN_H])
         })),
+        // the window is called Citron now, but the config stays where v2 kept it, so nobody's
+        // settings vanish on the upgrade
+        persistence_path: eframe::storage_dir("Citron v2").map(|d| d.join("app.ron")),
         ..Default::default()
     };
     let result = eframe::run_native(
-        "Citron v2",
+        "Citron",
         options,
         Box::new(|cc| {
-            setup_fonts(&cc.egui_ctx);
-            setup_style(&cc.egui_ctx);
-            egui_extras::install_image_loaders(&cc.egui_ctx); // svg loader for the about icons
+            ui::setup_fonts(&cc.egui_ctx);
+            ui::setup_style(&cc.egui_ctx);
             Ok(Box::new(CitronApp::new(cc)))
         }),
     );
@@ -276,7 +272,9 @@ fn main() -> eframe::Result {
         Ok(()) => log_event("exit: window closed normally"),
         Err(e) => log_event(&format!("exit: eframe error: {e}")),
     }
-    set_running_flag(false);
+    if !preview() {
+        set_running_flag(false);
+    }
     result
 }
 
@@ -289,7 +287,7 @@ fn load_icon() -> egui::IconData {
     let mut canvas = image::RgbaImage::new(side, side);
     let (ox, oy) = ((side - w) / 2, (side - h) / 2);
     for (x, y, p) in img.enumerate_pixels() {
-        canvas.put_pixel(ox + x, oy + y, image::Rgba([216, 242, 74, p[3]]));
+        canvas.put_pixel(ox + x, oy + y, image::Rgba([200, 241, 53, p[3]]));
     }
     egui::IconData {
         rgba: canvas.into_raw(),
@@ -304,10 +302,9 @@ fn load_tray_icon(px: u32) -> (Vec<u8>, u32, u32) {
     let img = image::load_from_memory(include_bytes!("../assets/citron_fruit.png"))
         .expect("icon")
         .to_rgba8();
-    // recolor to brand lime via the source alpha
     let mut lime = image::RgbaImage::new(img.width(), img.height());
     for (x, y, p) in img.enumerate_pixels() {
-        lime.put_pixel(x, y, image::Rgba([216, 242, 74, p[3]]));
+        lime.put_pixel(x, y, image::Rgba([200, 241, 53, p[3]]));
     }
     let scale = px as f32 / img.width().max(img.height()) as f32;
     let nw = ((img.width() as f32 * scale).round() as u32).max(1);
@@ -318,81 +315,10 @@ fn load_tray_icon(px: u32) -> (Vec<u8>, u32, u32) {
     (canvas.into_raw(), px, px)
 }
 
-/// bake the wordmark at its exact device-pixel draw size so it's crisp 1:1 instead of
-/// mipmap-downscaled. rebaked when the dpi changes.
-fn bake_logo(ctx: &egui::Context, ppp: f32) -> (egui::TextureHandle, f32) {
-    let img = image::load_from_memory(include_bytes!("../assets/citron_logo.png"))
-        .expect("logo")
-        .to_rgba8();
-    let aspect = img.width() as f32 / img.height() as f32;
-    let h_px = (LOGO_H * ppp).round().max(1.0) as u32;
-    let w_px = ((h_px as f32) * aspect).round().max(1.0) as u32;
-    let resized = image::imageops::resize(&img, w_px, h_px, image::imageops::FilterType::Lanczos3);
-    let color = egui::ColorImage::from_rgba_unmultiplied(
-        [resized.width() as usize, resized.height() as usize],
-        resized.as_raw(),
-    );
-    // no mipmaps, already at display res so it samples 1:1
-    let tex = ctx.load_texture("citron_logo", color, egui::TextureOptions::LINEAR);
-    (tex, aspect)
-}
-
-fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "poppins".into(),
-        Arc::new(egui::FontData::from_static(include_bytes!(
-            "../assets/Poppins-Regular.ttf"
-        ))),
-    );
-    fonts.font_data.insert(
-        "poppins_semibold".into(),
-        Arc::new(egui::FontData::from_static(include_bytes!(
-            "../assets/Poppins-SemiBold.ttf"
-        ))),
-    );
-    fonts.font_data.insert(
-        "lucide".into(),
-        Arc::new(egui::FontData::from_static(include_bytes!(
-            "../assets/lucide.ttf"
-        ))),
-    );
-    let prop = fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default();
-    prop.insert(0, "poppins".into());
-    prop.push("lucide".into());
-    fonts.families.insert(
-        egui::FontFamily::Name("semibold".into()),
-        vec!["poppins_semibold".into(), "lucide".into()],
-    );
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("icons".into()), vec!["lucide".into()]);
-    ctx.set_fonts(fonts);
-}
-
-fn setup_style(ctx: &egui::Context) {
-    let mut style = (*ctx.global_style()).clone();
-    let mut v = egui::Visuals::dark();
-    v.override_text_color = Some(TXT);
-    v.panel_fill = BG;
-    v.window_fill = BG;
-    v.extreme_bg_color = PANEL2;
-    v.selection.bg_fill = Color32::from_rgb(70, 84, 30);
-    v.widgets.noninteractive.bg_stroke = Stroke::NONE;
-    style.visuals = v;
-    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    ctx.set_global_style(style);
-}
-
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
-    Left,
-    Right,
-    BlockHit,
-    Sounds,
+    Clicker,
+    Macros,
     Settings,
 }
 
@@ -409,6 +335,19 @@ enum RebindTarget {
     Panic,
     Taskbar,
     BlockHit,
+    /// a macro's trigger key, by index into `macros`
+    Macro(usize),
+    /// the key minecraft uses for hotbar slot n (0-based)
+    Hotbar(usize),
+    /// the key of a custom macro's key step: (macro index, step index)
+    MacroStep(usize, usize),
+}
+
+/// which entry the macros list has open: blockhit is a preset there, it just runs on its own engine
+#[derive(Clone, Copy, PartialEq)]
+enum MacroSel {
+    BlockHit,
+    Preset(usize),
 }
 
 fn default_panic_key() -> String {
@@ -488,6 +427,30 @@ impl Default for BlockHit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum BgKind {
+    #[default]
+    None,
+    Grid,
+    Dots,
+    Image,
+}
+
+/// what sits behind the cards. cards stay opaque so text is always on a calm surface; the
+/// background only shows around them, under a dim layer of the panel colour.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Background {
+    kind: BgKind,
+    path: Option<std::path::PathBuf>,
+    dim: f32,
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Self { kind: BgKind::None, path: None, dim: 60.0 }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Config {
     left: Clicker,
@@ -512,10 +475,21 @@ struct Config {
     blockhit: BlockHit,
     #[serde(default)]
     custom_wav: Option<std::path::PathBuf>,
+    #[serde(default)]
+    macros: Vec<macros::Macro>,
+    #[serde(default = "macros::default_hotbar")]
+    hotbar: [String; 9],
+    #[serde(default)]
+    background: Background,
+    /// the window size from last time, in points; grown with the grip
+    #[serde(default)]
+    win_size: Option<[f32; 2]>,
 }
 
 struct CitronApp {
     tab: Tab,
+    /// which side the clicker screen is showing
+    side_left: bool,
     left: Clicker,
     right: Clicker,
     right_hold: bool,
@@ -528,10 +502,6 @@ struct CitronApp {
     start_system: bool,
     tray: bool,
     autoupdate: bool,
-    histo: Vec<f32>,
-    logo: egui::TextureHandle,
-    logo_aspect: f32,
-    logo_ppp: f32,
     saved: Option<Config>,
     engine: EngineHandle,
     last_pushed: Option<EngineConfig>,
@@ -554,14 +524,35 @@ struct CitronApp {
     screen_hide: bool,
     taskbar_key: String,
     blockhit: BlockHit,
+    macros: Vec<macros::Macro>,
+    hotbar: [String; 9],
+    macro_sel: MacroSel,
+    /// result of the last options.txt import, shown under the hotbar
+    hotbar_note: Option<String>,
+    /// custom macros: showing the script instead of the visual steps
+    macro_script_view: bool,
+    /// the script being typed, while it doesn't parse yet, and why
+    macro_script_draft: Option<(usize, String)>,
+    macro_script_err: Option<String>,
+    background: Background,
+    win_size: Option<[f32; 2]>,
+    /// the saved window size has been applied (first frame only)
+    size_applied: bool,
+    /// a newer version is staged over this exe; restarting picks it up
+    update_ready: Option<String>,
+    /// the decoded background and the file it came from, so it only reloads when the path changes
+    bg_tex: Option<(std::path::PathBuf, egui::TextureHandle)>,
+    bg_failed: Option<std::path::PathBuf>,
+    bg_input: String,
+    bg_note: Option<String>,
     crash_note: Option<String>,
     screen_applied: Option<bool>,
 }
 
-/// empty or "Default" means the clicker keeps its own mouse button as the trigger
+/// empty, "Default" or "None" means the clicker keeps its own mouse button as the trigger
 fn trigger_vk_of(name: &str) -> i32 {
     let n = name.trim();
-    if n.is_empty() || n.eq_ignore_ascii_case("default") {
+    if n.is_empty() || n.eq_ignore_ascii_case("default") || n.eq_ignore_ascii_case("none") {
         0
     } else {
         engine::vk_from_name(n)
@@ -591,25 +582,13 @@ fn snap_of(ck: &Clicker, is_left: bool) -> ClickerSnap {
 
 impl CitronApp {
     fn new(cc: &eframe::CreationContext) -> Self {
-        let logo_ppp = cc.egui_ctx.pixels_per_point();
-        let (logo, logo_aspect) = bake_logo(&cc.egui_ctx, logo_ppp);
-
-        let histo = (0..46)
-            .map(|i| {
-                let x = i as f32;
-                let base = (x * 0.5).sin() * 0.5 + 0.5;
-                let n = ((x * 12.9898).sin() * 43758.5453).fract().abs();
-                0.28 + (base * 0.5 + n * 0.4).min(1.0) * 0.7
-            })
-            .collect();
-
-        let left = Clicker {
-            enabled: true,
-            min_cps: 13.0,
-            max_cps: 19.0,
-            cps: 16.0,
-            suspend: "Mouse 5".into(),
-            hotkey: "V".into(),
+        let clicker = |enabled, min_cps, max_cps, cps, suspend: &str, hotkey: &str| Clicker {
+            enabled,
+            min_cps,
+            max_cps,
+            cps,
+            suspend: suspend.into(),
+            hotkey: hotkey.into(),
             avoid_gui: true,
             humanize: true,
             jitter: false,
@@ -620,24 +599,10 @@ impl CitronApp {
             trigger: "Default".into(),
             priming: false,
         };
-        let right = Clicker {
-            enabled: false,
-            min_cps: 8.0,
-            max_cps: 12.0,
-            cps: 10.0,
-            suspend: "None".into(),
-            hotkey: "None".into(),
-            avoid_gui: true,
-            humanize: true,
-            jitter: false,
-            jitter_strength: 2,
-            only_ingame: true,
-            afk: false,
-            double_click: false,
-            trigger: "Default".into(),
-            priming: false,
-        };
+        let left = clicker(true, 13.0, 19.0, 16.0, "Mouse 5", "V");
+        let right = clicker(false, 8.0, 12.0, 10.0, "None", "None");
         let audio = audio::AudioHandle::spawn();
+        // the real config (macros included) goes in on the first frame through sync_engine
         let engine = EngineHandle::start(
             cc.egui_ctx.clone(),
             EngineConfig {
@@ -655,6 +620,7 @@ impl CitronApp {
                     only_ingame: true,
                     hotkey_vk: 0,
                 },
+                macros: Vec::new(),
                 audio: engine::AudioConfig {
                     enabled: true,
                     volume: 0.70,
@@ -667,7 +633,8 @@ impl CitronApp {
         let (tray_rgba, tray_w, tray_h) = load_tray_icon(os::small_icon_px());
         let tray_mgr = tray::TrayManager::new(tray_rgba, tray_w, tray_h);
         let mut app = Self {
-            tab: Tab::Left,
+            tab: Tab::Clicker,
+            side_left: true,
             left,
             right,
             right_hold: true,
@@ -676,14 +643,10 @@ impl CitronApp {
             volume: 70.0,
             separate: false,
             pitch_var: true,
-            accent: Color32::from_rgb(216, 242, 74),
+            accent: tok::LIME,
             start_system: false,
             tray: false,
             autoupdate: true,
-            histo,
-            logo,
-            logo_aspect,
-            logo_ppp,
             saved: None,
             engine,
             last_pushed: None,
@@ -706,6 +669,21 @@ impl CitronApp {
             screen_hide: false,
             taskbar_key: "Insert".into(),
             blockhit: BlockHit::default(),
+            macros: macros::presets(),
+            hotbar: macros::default_hotbar(),
+            macro_sel: MacroSel::BlockHit,
+            hotbar_note: None,
+            macro_script_view: false,
+            macro_script_draft: None,
+            macro_script_err: None,
+            background: Background::default(),
+            win_size: None,
+            size_applied: false,
+            update_ready: None,
+            bg_tex: None,
+            bg_failed: None,
+            bg_input: String::new(),
+            bg_note: None,
             crash_note: PREV_CRASH.get().cloned().flatten(),
             screen_applied: None,
         };
@@ -714,8 +692,38 @@ impl CitronApp {
                 app.apply(cfg);
             }
         }
-        // clear leftovers from a prior update, then maybe check for a newer release in the
-        // background. it stages over this exe for the next launch.
+        // `--tab macros|settings`, `--right` and `--macro <id>` open straight onto a screen, for
+        // screenshots and testing
+        let args: Vec<String> = std::env::args().collect();
+        let arg = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+        match arg("--tab").as_deref() {
+            Some("macros") => app.tab = Tab::Macros,
+            Some("settings") => app.tab = Tab::Settings,
+            _ => {}
+        }
+        if args.iter().any(|a| a == "--right") {
+            app.side_left = false;
+        }
+        if let Some(k) = arg("--macro").and_then(|id| app.macros.iter().position(|m| m.id == id)) {
+            app.macro_sel = MacroSel::Preset(k);
+        }
+        if args.iter().any(|a| a == "--new-macro") {
+            let m = macros::new_custom(&app.macros);
+            app.macros.push(m);
+            app.macro_sel = MacroSel::Preset(app.macros.len() - 1);
+            app.tab = Tab::Macros;
+        }
+        if args.iter().any(|a| a == "--script") {
+            app.macro_script_view = true;
+        }
+        if preview() && args.iter().any(|a| a == "--fake-update") {
+            app.update_ready = Some("3.0.1".into());
+        }
+        if let Some(p) = arg("--bg") {
+            app.background.kind = BgKind::Image;
+            app.bg_input = p.clone();
+            app.background.path = Some(p.into());
+        }
         // a tray icon that failed to build must not leave the setting on: the close button would
         // hide the window with no icon left to bring it back
         log_event(&format!(
@@ -727,6 +735,8 @@ impl CitronApp {
             app.tray = false;
             log_event("tray unavailable, close-to-tray forced off");
         }
+        // clear leftovers from a prior update, then maybe check for a newer release in the
+        // background. it stages over this exe for the next launch.
         update::startup_cleanup();
         if app.autoupdate {
             update::spawn_check();
@@ -753,6 +763,10 @@ impl CitronApp {
             taskbar_key: self.taskbar_key.clone(),
             blockhit: self.blockhit.clone(),
             custom_wav: self.custom_wav.clone(),
+            macros: self.macros.clone(),
+            hotbar: self.hotbar.clone(),
+            background: self.background.clone(),
+            win_size: self.win_size,
         }
     }
 
@@ -762,23 +776,27 @@ impl CitronApp {
         let mut fixed = Vec::new();
         if is_primary_click(&self.panic_key) {
             self.panic_key = default_panic_key();
-            fixed.push("panic key");
+            fixed.push("panic key".to_string());
         }
         if is_primary_click(&self.taskbar_key) {
             self.taskbar_key = default_taskbar_key();
-            fixed.push("taskbar key");
+            fixed.push("taskbar key".to_string());
         }
-        if is_primary_click(&self.left.hotkey) {
-            self.left.hotkey = "None".into();
-            fixed.push("left hotkey");
+        for (name, key) in [
+            ("left hotkey", &mut self.left.hotkey),
+            ("right hotkey", &mut self.right.hotkey),
+            ("blockhit hotkey", &mut self.blockhit.hotkey),
+        ] {
+            if is_primary_click(key) {
+                *key = "None".into();
+                fixed.push(name.to_string());
+            }
         }
-        if is_primary_click(&self.right.hotkey) {
-            self.right.hotkey = "None".into();
-            fixed.push("right hotkey");
-        }
-        if is_primary_click(&self.blockhit.hotkey) {
-            self.blockhit.hotkey = "None".into();
-            fixed.push("blockhit hotkey");
+        for m in &mut self.macros {
+            if is_primary_click(&m.key) {
+                m.key = "None".into();
+                fixed.push(format!("{} key", m.name));
+            }
         }
         if !fixed.is_empty() {
             log_event(&format!("reset {} (was bound to a left/right click)", fixed.join(", ")));
@@ -794,7 +812,12 @@ impl CitronApp {
         self.volume = c.volume;
         self.separate = c.separate;
         self.pitch_var = c.pitch_var;
-        self.accent = Color32::from_rgb(c.accent[0], c.accent[1], c.accent[2]);
+        // v2's lime was a touch warmer; move anyone still on it to the v3 lime
+        self.accent = if c.accent == [216, 242, 74] {
+            tok::LIME
+        } else {
+            Color32::from_rgb(c.accent[0], c.accent[1], c.accent[2])
+        };
         self.start_system = c.start_system;
         self.tray = c.tray;
         self.autoupdate = c.autoupdate;
@@ -803,6 +826,16 @@ impl CitronApp {
         self.taskbar_key = c.taskbar_key;
         self.blockhit = c.blockhit;
         self.custom_wav = c.custom_wav;
+        self.macros = macros::merge(&c.macros);
+        self.hotbar = c.hotbar;
+        self.background = c.background;
+        self.win_size = c.win_size;
+        self.bg_input = self
+            .background
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         self.fix_primary_click_binds();
         self.last_pack = self.pack;
         // reload a saved custom sound, fall back to default if it's gone/bad
@@ -823,6 +856,37 @@ impl CitronApp {
         }
     }
 
+    /// the key a hotbar slot (1-9) is bound to in minecraft, as a vk
+    fn hotbar_vk(&self, slot: u8) -> i32 {
+        let i = slot.clamp(1, 9) as usize - 1;
+        engine::vk_from_name(&self.hotbar[i])
+    }
+
+    fn macro_snaps(&self) -> Vec<MacroSnap> {
+        self.macros
+            .iter()
+            .map(|m| MacroSnap {
+                enabled: m.enabled,
+                trigger_vk: engine::vk_from_name(&m.key),
+                only_ingame: m.only_ingame,
+                steps: m
+                    .steps
+                    .iter()
+                    .map(|s| match s {
+                        macros::Step::Slot { role, .. } => {
+                            MacroStep::Key(m.roles.get(*role).map(|r| self.hotbar_vk(r.slot)).unwrap_or(0))
+                        }
+                        macros::Step::Attack { .. } => MacroStep::Attack,
+                        macros::Step::Use { .. } => MacroStep::Use,
+                        macros::Step::Wait { ms, .. } => MacroStep::Wait(*ms),
+                        macros::Step::Hotbar { slot } => MacroStep::Key(self.hotbar_vk(*slot)),
+                        macros::Step::Key { key } => MacroStep::Key(engine::vk_from_name(key)),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
     fn to_engine_config(&self) -> EngineConfig {
         EngineConfig {
             left: snap_of(&self.left, true),
@@ -839,6 +903,7 @@ impl CitronApp {
                 only_ingame: self.blockhit.only_ingame,
                 hotkey_vk: engine::vk_from_name(&self.blockhit.hotkey),
             },
+            macros: self.macro_snaps(),
             audio: engine::AudioConfig {
                 enabled: self.sounds_on,
                 volume: self.volume / 100.0,
@@ -860,16 +925,6 @@ impl CitronApp {
         if self.last_pushed.as_ref() != Some(&ec) {
             *engine::lock_cfg(&self.engine.config) = ec.clone();
             self.last_pushed = Some(ec);
-        }
-    }
-
-    fn ensure_logo(&mut self, ctx: &egui::Context) {
-        let ppp = ctx.pixels_per_point();
-        if (ppp - self.logo_ppp).abs() > 0.01 {
-            let (tex, aspect) = bake_logo(ctx, ppp);
-            self.logo = tex;
-            self.logo_aspect = aspect;
-            self.logo_ppp = ppp;
         }
     }
 
@@ -938,7 +993,7 @@ impl CitronApp {
 
     // screenshare exclusion is a plain toggle applied here. taskbar hide is hotkey-only and runs
     // on the engine thread (so it works while the game is focused), so it's not handled here.
-    fn apply_window_features(&mut self, _ctx: &egui::Context) {
+    fn apply_window_features(&mut self) {
         if self.screen_applied != Some(self.screen_hide) {
             os::set_screen_capture_excluded(self.screen_hide);
             self.screen_applied = Some(self.screen_hide);
@@ -991,16 +1046,16 @@ impl CitronApp {
                     .fixed_pos(area.min)
                     .show(ctx, |ui| {
                         egui::Frame::default()
-                            .fill(PANEL)
-                            .stroke(Stroke::new(1.0, WIN_BORDER))
-                            .inner_margin(Margin::same(6))
+                            .fill(tok::CARD)
+                            .stroke(Stroke::new(1.0_f32, ui::alpha(tok::TEXT, 0.08)))
+                            .inner_margin(egui::Margin::same(6))
                             .show(ui, |ui| {
                                 ui.set_width(area.width() - 12.0);
                                 ui.spacing_mut().item_spacing.y = 4.0;
-                                if tray_menu_item(ui, ic::TRAY, "Show Citron v2", accent) {
+                                if screens::tray_menu_item(ui, ic::TRAY, "Show Citron", accent) {
                                     show = true;
                                 }
-                                if tray_menu_item(ui, ic::POWER, "Quit", accent) {
+                                if screens::tray_menu_item(ui, ic::POWER, "Quit", accent) {
                                     quit = true;
                                 }
                             });
@@ -1037,384 +1092,101 @@ impl CitronApp {
             ctx.request_repaint();
         }
     }
+
+    /// take the next key press for `target`
+    fn arm(&mut self, ctx: &egui::Context, target: RebindTarget) {
+        self.rebind = Some(target);
+        self.rebind_armed_at = ctx.cumulative_frame_nr();
+    }
+
+    /// grab the first key or mouse press while a rebind is armed and store it as a name
+    fn capture_rebind(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.rebind else { return };
+        let armed_at = self.rebind_armed_at;
+        let this_frame = ctx.cumulative_frame_nr();
+        let mut captured: Option<String> = ctx.input(|i| {
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Key { key, pressed: true, repeat: false, .. } => {
+                        if let Some(name) = key_name(*key) {
+                            return Some(name.to_string());
+                        }
+                    }
+                    egui::Event::PointerButton { button, pressed: true, .. } => {
+                        if this_frame == armed_at {
+                            continue; // ignore the click that armed the rebind
+                        }
+                        return Some(button_name(*button).to_string());
+                    }
+                    _ => {}
+                }
+            }
+            None
+        });
+        // caps lock has no egui key event, poll it directly (skip the arming frame)
+        if captured.is_none() && this_frame != armed_at && os::key_held(0x14) {
+            captured = Some("Caps Lock".to_string());
+        }
+        // modifiers (shift/ctrl/alt) don't arrive as egui Key events either
+        if captured.is_none() && this_frame != armed_at {
+            let m = ctx.input(|i| i.modifiers);
+            if m.shift {
+                captured = Some("Shift".to_string());
+            } else if m.ctrl {
+                captured = Some("Ctrl".to_string());
+            } else if m.alt {
+                captured = Some("Alt".to_string());
+            }
+        }
+        if let Some(name) = captured {
+            // a left/right click can't drive a toggle or the panic key: it would fire on every
+            // click, and a panic key on left click quits on the next click, so settings could
+            // never be reached again to undo it. a click like that cancels the rebind instead.
+            if !(is_primary_click(&name) && binds_action(target)) {
+                match target {
+                    RebindTarget::Clicker { is_left, slot } => {
+                        let ck = if is_left { &mut self.left } else { &mut self.right };
+                        match slot {
+                            BindSlot::Suspend => ck.suspend = name,
+                            BindSlot::Hotkey => ck.hotkey = name,
+                            BindSlot::Trigger => ck.trigger = name,
+                        }
+                    }
+                    RebindTarget::Panic => self.panic_key = name,
+                    RebindTarget::Taskbar => self.taskbar_key = name,
+                    RebindTarget::BlockHit => self.blockhit.hotkey = name,
+                    RebindTarget::Macro(i) => {
+                        if let Some(m) = self.macros.get_mut(i) {
+                            m.key = name;
+                        }
+                    }
+                    RebindTarget::Hotbar(i) => {
+                        // escape clears a toggle bind, but a hotbar slot always has some key
+                        if name != "None" {
+                            self.hotbar[i] = name;
+                        }
+                    }
+                    RebindTarget::MacroStep(mi, si) => {
+                        if name != "None" {
+                            if let Some(m) = self.macros.get_mut(mi) {
+                                if let Some(macros::Step::Key { key }) = m.steps.get_mut(si) {
+                                    *key = name;
+                                }
+                                m.script = macros::to_script(&m.steps);
+                            }
+                        }
+                    }
+                }
+            }
+            self.rebind = None;
+        }
+        ctx.request_repaint();
+    }
 }
 
 impl Drop for CitronApp {
     fn drop(&mut self) {
         self.engine.shutdown();
-    }
-}
-
-fn semibold(text: &str, size: f32, color: Color32) -> RichText {
-    RichText::new(text)
-        .size(size)
-        .color(color)
-        .family(egui::FontFamily::Name("semibold".into()))
-}
-
-fn iconrt(ch: char, size: f32, color: Color32) -> RichText {
-    RichText::new(ch)
-        .size(size)
-        .color(color)
-        .family(egui::FontFamily::Name("icons".into()))
-}
-
-fn paint_icon(p: &egui::Painter, center: Pos2, ch: char, size: f32, color: Color32) {
-    p.text(
-        center,
-        Align2::CENTER_CENTER,
-        ch,
-        FontId::new(size, egui::FontFamily::Name("icons".into())),
-        color,
-    );
-}
-
-fn cap(text: &str, color: Color32) -> RichText {
-    RichText::new(text).size(11.0).color(color).extra_letter_spacing(1.3)
-}
-
-fn card() -> egui::Frame {
-    egui::Frame::default()
-        .fill(PANEL)
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(16))
-}
-
-fn row_frame() -> egui::Frame {
-    egui::Frame::default()
-        .fill(PANEL)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(13, 11))
-}
-
-fn icon_box(ui: &mut egui::Ui, ch: char, accent: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(9), PANEL2);
-    paint_icon(ui.painter(), rect.center(), ch, 17.0, accent);
-}
-
-// straight rgb lerp (colours here are opaque)
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
-}
-
-fn tray_menu_item(ui: &mut egui::Ui, glyph: char, label: &str, accent: Color32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-    let hov = resp.hovered();
-    if hov {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), PANEL2);
-    }
-    let col = if hov { accent } else { TXT };
-    paint_icon(ui.painter(), Pos2::new(rect.left() + 16.0, rect.center().y), glyph, 15.0, col);
-    let g = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
-        col,
-    );
-    ui.painter()
-        .galley(Pos2::new(rect.left() + 32.0, rect.center().y - g.size().y / 2.0), g, col);
-    resp.clicked()
-}
-
-fn toggle(ui: &mut egui::Ui, on: &mut bool, accent: Color32) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    // glide the knob + crossfade the colours instead of snapping
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(12), lerp_color(TRACK, accent, t));
-    let r = rect.height() * 0.5 - 3.0;
-    let off_x = rect.left() + r + 3.0;
-    let on_x = rect.right() - r - 3.0;
-    let cx = off_x + (on_x - off_x) * t;
-    p.circle_filled(Pos2::new(cx, rect.center().y), r, lerp_color(KNOB_OFF, BG, t));
-    resp
-}
-
-// cps without a trailing .0: 13, but 13.5 keeps its decimal
-fn fmt_cps(v: f32) -> String {
-    if (v - v.round()).abs() < 0.05 {
-        format!("{}", v.round() as i32)
-    } else {
-        format!("{:.1}", v)
-    }
-}
-
-fn dual_range(ui: &mut egui::Ui, min: &mut f32, max: &mut f32, accent: Color32) {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click_and_drag());
-    let (lo, hi) = (1.0_f32, 20.0_f32);
-    let to_x = |v: f32| rect.left() + (v - lo) / (hi - lo) * rect.width();
-
-    if resp.dragged() || resp.clicked() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let val = ((lo + t * (hi - lo)) * 10.0).round() / 10.0; // 0.1 steps: decimals + smooth
-            if (pos.x - to_x(*min)).abs() <= (pos.x - to_x(*max)).abs() {
-                *min = val.min(*max);
-            } else {
-                *max = val.max(*min);
-            }
-        }
-    }
-
-    let y = rect.center().y;
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(rect.left(), y - 2.0), Pos2::new(rect.right(), y + 2.0)),
-        CornerRadius::same(2),
-        TRACK,
-    );
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(to_x(*min), y - 2.0), Pos2::new(to_x(*max), y + 2.0)),
-        CornerRadius::same(2),
-        accent,
-    );
-    for v in [*min, *max] {
-        p.circle_filled(Pos2::new(to_x(v), y), 9.0, accent);
-        p.circle_filled(Pos2::new(to_x(v), y), 4.0, BG);
-    }
-}
-
-fn single_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, accent: Color32) {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click_and_drag());
-    let to_x = |v: f32| rect.left() + (v - min) / (max - min) * rect.width();
-    if resp.dragged() || resp.clicked() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            *value = min + t * (max - min);
-        }
-    }
-    let y = rect.center().y;
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(rect.left(), y - 2.0), Pos2::new(rect.right(), y + 2.0)),
-        CornerRadius::same(2),
-        TRACK,
-    );
-    let hx = to_x(*value);
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(rect.left(), y - 2.0), Pos2::new(hx, y + 2.0)),
-        CornerRadius::same(2),
-        accent,
-    );
-    p.circle_filled(Pos2::new(hx, y), 9.0, accent);
-    p.circle_filled(Pos2::new(hx, y), 4.0, BG);
-}
-
-/// dual range slider over arbitrary bounds, snapped to whole units
-fn dual_range_ms(ui: &mut egui::Ui, min: &mut f32, max: &mut f32, lo: f32, hi: f32, accent: Color32) {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click_and_drag());
-    let to_x = |v: f32| rect.left() + (v - lo) / (hi - lo) * rect.width();
-    if resp.dragged() || resp.clicked() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let val = (lo + t * (hi - lo)).round();
-            if (pos.x - to_x(*min)).abs() <= (pos.x - to_x(*max)).abs() {
-                *min = val.min(*max);
-            } else {
-                *max = val.max(*min);
-            }
-        }
-    }
-    let y = rect.center().y;
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(rect.left(), y - 2.0), Pos2::new(rect.right(), y + 2.0)),
-        CornerRadius::same(2),
-        TRACK,
-    );
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(to_x(*min), y - 2.0), Pos2::new(to_x(*max), y + 2.0)),
-        CornerRadius::same(2),
-        accent,
-    );
-    for v in [*min, *max] {
-        p.circle_filled(Pos2::new(to_x(v), y), 9.0, accent);
-        p.circle_filled(Pos2::new(to_x(v), y), 4.0, BG);
-    }
-}
-
-fn histogram(ui: &mut egui::Ui, histo: &[f32], accent: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
-    let n = histo.len().max(1);
-    let gap = 2.0;
-    let bw = ((rect.width() - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
-    let p = ui.painter();
-    for (i, h) in histo.iter().enumerate() {
-        let x = rect.left() + i as f32 * (bw + gap);
-        let bh = rect.height() * h;
-        p.rect_filled(
-            Rect::from_min_max(Pos2::new(x, rect.bottom() - bh), Pos2::new(x + bw, rect.bottom())),
-            CornerRadius::same(1),
-            accent.linear_multiply(0.4 + 0.6 * h),
-        );
-    }
-}
-
-fn avg_pill(ui: &mut egui::Ui, avg_value: f32, accent: Color32) {
-    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
-    let avg = fmt_cps(avg_value);
-    let p = ui.painter();
-    let g_lbl = p.layout_no_wrap("Avg cps".to_string(), FontId::proportional(12.5), MUT);
-    let g_val = p.layout_no_wrap(
-        avg,
-        FontId::new(12.5, egui::FontFamily::Name("semibold".into())),
-        accent,
-    );
-    let (lbl_sz, val_sz) = (g_lbl.size(), g_val.size());
-    let (pad, gap, icon_w) = (12.0, 6.0, 15.0);
-    let content_w = icon_w + gap + lbl_sz.x + gap + val_sz.x;
-    let pill = Rect::from_center_size(row.center(), Vec2::new(content_w + pad * 2.0, 26.0));
-    p.rect_filled(pill, CornerRadius::same(9), PANEL2);
-    let cy = row.center().y;
-    let mut x = pill.left() + pad;
-    paint_icon(p, Pos2::new(x + 7.0, cy), ic::CHART, 13.0, MUT);
-    x += icon_w + gap;
-    p.galley(Pos2::new(x, cy - lbl_sz.y / 2.0), g_lbl, MUT);
-    x += lbl_sz.x + gap;
-    p.galley(Pos2::new(x, cy - val_sz.y / 2.0), g_val, accent);
-}
-
-fn link_chip(ui: &mut egui::Ui, src: egui::ImageSource<'static>, label: &str, url: &str, accent: Color32) {
-    let r = egui::Frame::default()
-        .fill(PANEL2)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(11, 7))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::Image::new(src).fit_to_exact_size(Vec2::splat(15.0)).tint(accent));
-                ui.add_space(7.0);
-                ui.label(RichText::new(label).size(12.5).color(accent));
-            });
-        });
-    let resp = r.response.interact(Sense::click());
-    if resp.clicked() {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-}
-
-fn mini_btn(ui: &mut egui::Ui, label: &str, accent: Color32) -> bool {
-    let font = FontId::new(11.5, egui::FontFamily::Name("semibold".into()));
-    let g = ui.painter().layout_no_wrap(label.to_string(), font, accent);
-    let (rect, resp) = ui.allocate_exact_size(g.size() + Vec2::new(18.0, 10.0), Sense::click());
-    let bg = if resp.hovered() { accent } else { PANEL2 };
-    let fg = if resp.hovered() { BG } else { accent };
-    ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
-    let g2 = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::new(11.5, egui::FontFamily::Name("semibold".into())),
-        fg,
-    );
-    ui.painter().galley(rect.center() - g2.size() / 2.0, g2, fg);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-fn modal_btn(ui: &mut egui::Ui, label: &str, color: Color32, filled: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
-    let (fill, txt) = if filled { (color, BG) } else { (PANEL2, color) };
-    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
-    let g = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
-        txt,
-    );
-    ui.painter()
-        .galley(rect.center() - g.size() / 2.0, g, txt);
-    resp.clicked()
-}
-
-fn option_row(
-    ui: &mut egui::Ui,
-    icon: char,
-    title: &str,
-    sub: &str,
-    accent: Color32,
-    add: impl FnOnce(&mut egui::Ui),
-) {
-    row_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            icon_box(ui, icon, accent);
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.add_space(if sub.is_empty() { 7.0 } else { 1.0 });
-                ui.label(RichText::new(title).size(13.5).color(TXT));
-                if !sub.is_empty() {
-                    ui.label(RichText::new(sub).size(11.0).color(MUT));
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), add);
-        });
-    });
-}
-
-/// bind row for the three-across layout. the chip is laid out from the right first, so a long key
-/// name eats into the title's space instead of drawing on top of it.
-fn bind_row(
-    ui: &mut egui::Ui,
-    icon: char,
-    title: &str,
-    label: &str,
-    listening: bool,
-    accent: Color32,
-) -> bool {
-    let mut clicked = false;
-    row_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            icon_box(ui, icon, accent);
-            ui.add_space(4.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                clicked = bind_chip(ui, label, listening, accent);
-                ui.add_space(4.0);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(RichText::new(title).size(13.5).color(TXT));
-                });
-            });
-        });
-    });
-    clicked
-}
-
-/// keybind pill. shows "press a key…" while listening.
-fn bind_chip(ui: &mut egui::Ui, label: &str, listening: bool, accent: Color32) -> bool {
-    let txt = if listening { "Press\u{2026}" } else { label };
-    let font = FontId::new(12.5, egui::FontFamily::Name("semibold".into()));
-    let galley = ui.painter().layout_no_wrap(txt.to_string(), font.clone(), accent);
-    let size = galley.size() + Vec2::new(24.0, 12.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    // resting is borderless; hover/listening get an accent ring
-    let (fill, stroke, txt_col) = if listening {
-        (accent, Stroke::new(1.0, accent), BG)
-    } else if resp.hovered() {
-        (PANEL2, Stroke::new(1.0, accent), accent)
-    } else {
-        (PANEL2, Stroke::NONE, accent)
-    };
-    ui.painter()
-        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
-    let g = ui.painter().layout_no_wrap(txt.to_string(), font, txt_col);
-    ui.painter().galley(rect.center() - g.size() / 2.0, g, txt_col);
-    resp.clicked()
-}
-
-/// the bind rows sit three-across, so trim the long mouse names to keep the chip narrow
-fn short_bind(name: &str) -> &str {
-    match name.trim() {
-        "Left Click" => "Left",
-        "Right Click" => "Right",
-        "Middle Click" => "Middle",
-        "Caps Lock" => "Caps",
-        n => n,
     }
 }
 
@@ -1424,16 +1196,19 @@ fn is_primary_click(name: &str) -> bool {
     n.eq_ignore_ascii_case("left click") || n.eq_ignore_ascii_case("right click")
 }
 
-/// binds that fire an action on press, where a primary click would fire it on every click
+/// binds where a left/right click is refused. most fire an action on press, so a primary click
+/// would fire it on every click; a hotbar or macro step key has attack and use for clicks already,
+/// so a stray click there just cancels the rebind.
 fn binds_action(target: RebindTarget) -> bool {
     match target {
         RebindTarget::Clicker { slot, .. } => slot == BindSlot::Hotkey,
-        RebindTarget::Panic | RebindTarget::Taskbar | RebindTarget::BlockHit => true,
+        RebindTarget::Panic
+        | RebindTarget::Taskbar
+        | RebindTarget::BlockHit
+        | RebindTarget::Macro(_)
+        | RebindTarget::Hotbar(_)
+        | RebindTarget::MacroStep(..) => true,
     }
-}
-
-fn listening_for(rb: Option<RebindTarget>, is_left: bool, slot: BindSlot) -> bool {
-    matches!(rb, Some(RebindTarget::Clicker { is_left: l, slot: s }) if l == is_left && s == slot)
 }
 
 fn key_name(k: egui::Key) -> Option<&'static str> {
@@ -1466,69 +1241,15 @@ fn button_name(b: egui::PointerButton) -> &'static str {
     }
 }
 
-/// toggle cell for three-across rows. the toggle is placed first so the text can only shrink,
-/// never run underneath it.
-fn toggle_cell(
-    ui: &mut egui::Ui,
-    icon: char,
-    title: &str,
-    sub: &str,
-    hover: &str,
-    value: &mut bool,
-    accent: Color32,
-) {
-    row_frame()
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                icon_box(ui, icon, accent);
-                ui.add_space(4.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    toggle(ui, value, accent);
-                    ui.add_space(4.0);
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.add_space(1.0);
-                        ui.label(RichText::new(title).size(13.5).color(TXT));
-                        ui.label(RichText::new(sub).size(11.0).color(MUT));
-                    });
-                });
-            });
-        })
-        .response
-        .on_hover_text(hover);
-}
-
-fn three_col(
-    ui: &mut egui::Ui,
-    a: impl FnOnce(&mut egui::Ui),
-    b: impl FnOnce(&mut egui::Ui),
-    c: impl FnOnce(&mut egui::Ui),
-) {
-    ui.columns(3, |col| {
-        a(&mut col[0]);
-        b(&mut col[1]);
-        c(&mut col[2]);
-    });
-}
-
-fn two_col(ui: &mut egui::Ui, a: impl FnOnce(&mut egui::Ui), b: impl FnOnce(&mut egui::Ui)) {
-    ui.columns(2, |c| {
-        a(&mut c[0]);
-        b(&mut c[1]);
-    });
-}
-
-fn line(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(0), LINE);
-}
-
 impl eframe::App for CitronApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if preview() {
+            return;
+        }
         let snap = self.snapshot();
         eframe::set_value(storage, "config", &snap);
         self.saved = Some(snap);
@@ -1540,105 +1261,74 @@ impl eframe::App for CitronApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.ensure_logo(&ctx);
+        // bring back the size from last time (the window opens at the default size, then grows)
+        if !self.size_applied {
+            self.size_applied = true;
+            if let Some([w, h]) = self.win_size {
+                if w > WIN_W || h > WIN_H {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w.max(WIN_W), h.max(WIN_H))));
+                }
+            }
+        }
         let win = ctx.content_rect();
-        ui.painter().rect(
+        if win.width() >= WIN_W - 1.0 && win.height() >= WIN_H - 1.0 {
+            self.win_size = Some([win.width(), win.height()]);
+        }
+        if self.update_ready.is_none() {
+            self.update_ready = update::staged();
+        }
+        ui.painter().rect_filled(win, CornerRadius::same(16), tok::PANEL);
+        self.paint_background(ui, win);
+        ui.painter().rect_stroke(
             win.shrink(0.5),
             CornerRadius::same(16),
-            BG,
-            Stroke::new(1.0, WIN_BORDER),
+            Stroke::new(1.0_f32, ui::alpha(tok::TEXT, 0.07)),
             StrokeKind::Inside,
         );
 
         // window drag from empty space. added before the panels so widgets take clicks first; a
         // drag on empty space falls through here and moves the window.
-        let win_drag = ui.interact(win, egui::Id::new("window_drag"), Sense::click_and_drag());
+        let win_drag = ui.interact(win, egui::Id::new("window_drag"), egui::Sense::click_and_drag());
         if win_drag.drag_started() && self.rebind.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
-        // rebind capture: while armed, grab the first key/mouse press and map to a name
-        if let Some(target) = self.rebind {
-            let armed_at = self.rebind_armed_at;
-            let this_frame = ctx.cumulative_frame_nr();
-            let mut captured: Option<String> = ctx.input(|i| {
-                for ev in &i.events {
-                    match ev {
-                        egui::Event::Key { key, pressed: true, repeat: false, .. } => {
-                            if let Some(name) = key_name(*key) {
-                                return Some(name.to_string());
-                            }
-                        }
-                        egui::Event::PointerButton { button, pressed: true, .. } => {
-                            if this_frame == armed_at {
-                                continue; // ignore the click that armed the rebind
-                            }
-                            return Some(button_name(*button).to_string());
-                        }
-                        _ => {}
-                    }
-                }
-                None
-            });
-            // caps lock has no egui key event, poll it directly (skip the arming frame)
-            if captured.is_none() && this_frame != armed_at && os::key_held(0x14) {
-                captured = Some("Caps Lock".to_string());
-            }
-            // modifiers (shift/ctrl/alt) don't arrive as egui Key events either
-            if captured.is_none() && this_frame != armed_at {
-                let m = ctx.input(|i| i.modifiers);
-                if m.shift {
-                    captured = Some("Shift".to_string());
-                } else if m.ctrl {
-                    captured = Some("Ctrl".to_string());
-                } else if m.alt {
-                    captured = Some("Alt".to_string());
-                }
-            }
-            if let Some(name) = captured {
-                // a left/right click can't drive a toggle or the panic key: it would fire on every
-                // click, and a panic key on left click quits on the next click, so settings could
-                // never be reached again to undo it. a click like that cancels the rebind instead.
-                if !(is_primary_click(&name) && binds_action(target)) {
-                    match target {
-                        RebindTarget::Clicker { is_left, slot } => {
-                            let ck = if is_left { &mut self.left } else { &mut self.right };
-                            match slot {
-                                BindSlot::Suspend => ck.suspend = name,
-                                BindSlot::Hotkey => ck.hotkey = name,
-                                BindSlot::Trigger => ck.trigger = name,
-                            }
-                        }
-                        RebindTarget::Panic => self.panic_key = name,
-                        RebindTarget::Taskbar => self.taskbar_key = name,
-                        RebindTarget::BlockHit => self.blockhit.hotkey = name,
-                    }
-                }
-                self.rebind = None;
-            }
-            ctx.request_repaint();
-        }
+        self.capture_rebind(&ctx);
 
         egui::Panel::top("titlebar")
-            .frame(egui::Frame::default().fill(BG))
+            .frame(egui::Frame::default())
             .show_separator_line(false)
             .show_inside(ui, |ui| self.title_bar(&ctx, ui));
-        egui::Panel::top("tabs")
-            .frame(egui::Frame::default().fill(BG))
-            .show_separator_line(false)
-            .show_inside(ui, |ui| self.tab_bar(ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(BG).inner_margin(Margin::same(18)))
+            .frame(egui::Frame::default().inner_margin(egui::Margin {
+                left: 16,
+                right: 16,
+                top: 2,
+                bottom: 16,
+            }))
             .show_inside(ui, |ui| {
                 self.crash_banner(ui);
                 match self.tab {
-                    Tab::Left => self.clicker_tab(ui, true),
-                    Tab::Right => self.clicker_tab(ui, false),
-                    Tab::BlockHit => self.blockhit_tab(ui),
-                    Tab::Sounds => self.sounds_tab(ui),
-                    Tab::Settings => self.settings_tab(ui),
+                    Tab::Clicker => self.clicker_screen(ui),
+                    Tab::Macros => self.macros_screen(ui),
+                    Tab::Settings => self.settings_screen(ui),
                 }
             });
+
+        // the resize grip: two short diagonals in the corner. registered after everything else so
+        // it wins the press over the window-drag area underneath it.
+        let grip = egui::Rect::from_min_max(win.right_bottom() - egui::vec2(22.0, 22.0), win.right_bottom());
+        let gr = ui.interact(grip, egui::Id::new("resize_grip"), egui::Sense::drag());
+        if gr.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(egui::viewport::ResizeDirection::SouthEast));
+        }
+        let hov = ctx.animate_bool_with_time(gr.id, gr.hovered() || gr.dragged(), 0.14);
+        let ink = ui::lerp(ui::alpha(tok::TEXT, 0.38), ui::alpha(tok::TEXT, 0.8), hov);
+        let c = win.right_bottom() - egui::vec2(7.0, 7.0);
+        let st = Stroke::new(2.0_f32, ink);
+        ui.painter().line_segment([c + egui::vec2(-11.0, 0.0), c + egui::vec2(0.0, -11.0)], st);
+        ui.painter().line_segment([c + egui::vec2(-5.5, 0.0), c + egui::vec2(0.0, -5.5)], st);
+        gr.on_hover_cursor(egui::CursorIcon::ResizeNwSe);
 
         self.humanize_modal(&ctx);
         self.sync_engine();
@@ -1661,807 +1351,10 @@ impl eframe::App for CitronApp {
 
         self.sync_system(&ctx);
         self.tray_menu_popup(&ctx);
-        self.apply_window_features(&ctx);
+        self.apply_window_features();
 
         if self.saved.as_ref() != Some(&self.snapshot()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(1100));
         }
     }
-}
-
-impl CitronApp {
-    fn title_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let active = self.engine.signals.mc_running.load(Ordering::Relaxed);
-        egui::Frame::default()
-            .inner_margin(Margin {
-                left: 18,
-                right: 14,
-                top: 13,
-                bottom: 12,
-            })
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let lh = LOGO_H;
-                    let (lr, _) =
-                        ui.allocate_exact_size(Vec2::new(lh * self.logo_aspect, lh), Sense::hover());
-                    ui.painter().image(
-                        self.logo.id(),
-                        lr,
-                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                        self.accent,
-                    );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // with close-to-tray on, the x hides to the tray instead of quitting
-                        // (exit via the tray menu). minimize is always a normal taskbar minimize.
-                        let to_tray = self.tray && self.tray_mgr.is_some();
-                        if win_btn(ui, ic::CLOSE).clicked() {
-                            if to_tray {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                                self.hidden = true;
-                                log_event("hidden to tray (close button)");
-                            } else {
-                                log_event("exit: close button");
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                        }
-                        if win_btn(ui, ic::MINUS).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        }
-                        ui.add_space(6.0);
-                        status_pill(ui, active, self.accent);
-                    });
-                });
-            });
-        line(ui);
-    }
-
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let tabs = [
-            (Tab::Left, "LEFT CLICK", ic::MOUSE),
-            (Tab::Right, "RIGHT CLICK", ic::MOUSE),
-            (Tab::BlockHit, "BLOCKHIT", ic::SHIELD),
-            (Tab::Sounds, "SOUNDS", ic::VOLUME),
-            (Tab::Settings, "SETTINGS", ic::SETTINGS),
-        ];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let tw = ui.available_width() / tabs.len() as f32;
-            for (t, label, icon) in tabs {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw, 48.0), Sense::click());
-                let active = self.tab == t;
-                let col = if active { self.accent } else { MUT };
-                let galley = ui.painter().layout_no_wrap(
-                    label.to_string(),
-                    FontId::new(12.5, egui::FontFamily::Name("semibold".into())),
-                    col,
-                );
-                let total = 18.0 + 8.0 + galley.size().x;
-                let sx = rect.center().x - total / 2.0;
-                let y = rect.center().y;
-                paint_icon(ui.painter(), Pos2::new(sx + 9.0, y), icon, 16.0, col);
-                ui.painter()
-                    .galley(Pos2::new(sx + 26.0, y - galley.size().y / 2.0), galley, col);
-                if active {
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(rect.left() + tw * 0.26, rect.bottom() - 2.0),
-                            Pos2::new(rect.right() - tw * 0.26, rect.bottom()),
-                        ),
-                        CornerRadius::same(0),
-                        self.accent,
-                    );
-                }
-                if resp.clicked() {
-                    self.tab = t;
-                }
-            }
-        });
-        line(ui);
-    }
-
-    fn clicker_tab(&mut self, ui: &mut egui::Ui, is_left: bool) {
-        let accent = self.accent;
-        let histo = self.histo.clone();
-        let rebind = self.rebind;
-        let mut warn = false;
-        let mut arm_susp = false;
-        let mut arm_hot = false;
-        let mut arm_trig = false;
-        let ck = if is_left { &mut self.left } else { &mut self.right };
-        let title = if is_left { "LEFT CLICKER" } else { "RIGHT CLICKER" };
-
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.horizontal(|ui| {
-                ui.label(cap(title, accent));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    toggle(ui, &mut ck.enabled, accent);
-                });
-            });
-            ui.add_space(8.0);
-            if ck.humanize {
-                ui.columns(2, |c| {
-                    c[0].label(cap("MIN CPS", MUT));
-                    c[0].label(semibold(&fmt_cps(ck.min_cps), 40.0, accent));
-                    c[1].with_layout(Layout::top_down(Align::Max), |ui| {
-                        ui.label(cap("MAX CPS", MUT));
-                        ui.label(semibold(&fmt_cps(ck.max_cps), 40.0, accent));
-                    });
-                });
-                histogram(ui, &histo, accent);
-                ui.add_space(2.0);
-                dual_range(ui, &mut ck.min_cps, &mut ck.max_cps, accent);
-                ui.add_space(8.0);
-                avg_pill(ui, (ck.min_cps + ck.max_cps) / 2.0, accent);
-            } else {
-                ui.vertical_centered(|ui| {
-                    ui.label(cap("CPS", MUT));
-                    ui.label(semibold(&fmt_cps(ck.cps), 40.0, accent));
-                });
-                histogram(ui, &histo, accent);
-                ui.add_space(2.0);
-                single_slider(ui, &mut ck.cps, 1.0, 20.0, accent);
-                ck.cps = (ck.cps * 10.0).round() / 10.0; // 0.1 steps
-                ui.add_space(8.0);
-                let _ = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
-            }
-        });
-
-        ui.add_space(12.0);
-
-        // three across so the extra bind doesn't add another row to the tab
-        let trig_label = if ck.trigger.trim().is_empty() {
-            "Default"
-        } else {
-            ck.trigger.as_str()
-        };
-        three_col(
-            ui,
-            |ui| {
-                if bind_row(
-                    ui,
-                    ic::MOUSE,
-                    "Trigger",
-                    short_bind(trig_label),
-                    listening_for(rebind, is_left, BindSlot::Trigger),
-                    accent,
-                ) {
-                    arm_trig = true;
-                }
-            },
-            |ui| {
-                if bind_row(
-                    ui,
-                    ic::PAUSE,
-                    "Suspend",
-                    short_bind(ck.suspend.as_str()),
-                    listening_for(rebind, is_left, BindSlot::Suspend),
-                    accent,
-                ) {
-                    arm_susp = true;
-                }
-            },
-            |ui| {
-                if bind_row(
-                    ui,
-                    ic::KEYBOARD,
-                    "Hotkey",
-                    short_bind(ck.hotkey.as_str()),
-                    listening_for(rebind, is_left, BindSlot::Hotkey),
-                    accent,
-                ) {
-                    arm_hot = true;
-                }
-            },
-        );
-        ui.add_space(10.0);
-        let before_h = ck.humanize;
-        two_col(
-            ui,
-            |ui| {
-                option_row(ui, ic::EYE_OFF, "Avoid GUI", "Pause in menus", accent, |ui| {
-                    toggle(ui, &mut ck.avoid_gui, accent);
-                })
-            },
-            |ui| {
-                option_row(ui, ic::SPARKLES, "Humanize", "Natural timing + bursts", accent, |ui| {
-                    toggle(ui, &mut ck.humanize, accent);
-                })
-            },
-        );
-        if before_h && !ck.humanize {
-            ck.humanize = true; // stay on until confirmed in the modal
-            warn = true;
-        }
-        ui.add_space(10.0);
-        two_col(
-            ui,
-            |ui| {
-                // jitter on: strength slider sits left of the toggle, no extra row so the
-                // fixed-height window can't overflow
-                option_row(ui, ic::ACTIVITY, "Jitter", "Aim shake", accent, |ui| {
-                    toggle(ui, &mut ck.jitter, accent);
-                    if ck.jitter {
-                        ui.add_space(8.0);
-                        ui.label(semibold(&format!("{}", ck.jitter_strength), 13.0, accent));
-                        ui.add_space(6.0);
-                        let mut v = ck.jitter_strength as f32;
-                        single_slider(ui, &mut v, 1.0, 10.0, accent);
-                        ck.jitter_strength = v.round() as i32;
-                    }
-                })
-            },
-            |ui| {
-                option_row(ui, ic::GAMEPAD, "Only in-game", "Off = any window", accent, |ui| {
-                    toggle(ui, &mut ck.only_ingame, accent);
-                })
-            },
-        );
-        ui.add_space(10.0);
-        if is_left {
-            two_col(
-                ui,
-                |ui| {
-                    option_row(ui, ic::PLAY, "AFK mode", "Click without holding", accent, |ui| {
-                        toggle(ui, &mut ck.afk, accent);
-                    })
-                },
-                |ui| {
-                    option_row(ui, ic::MOUSE, "Double click", "Two clicks per press", accent, |ui| {
-                        toggle(ui, &mut ck.double_click, accent);
-                    })
-                },
-            );
-        } else {
-            // the right clicker also gets priming, so this row goes three across rather than
-            // adding a row of height
-            three_col(
-                ui,
-                |ui| {
-                    toggle_cell(
-                        ui,
-                        ic::PLAY,
-                        "AFK mode",
-                        "No hold",
-                        "Click without holding the button",
-                        &mut ck.afk,
-                        accent,
-                    )
-                },
-                |ui| {
-                    toggle_cell(
-                        ui,
-                        ic::MOUSE,
-                        "Double click",
-                        "2 per press",
-                        "Each press registers as two clicks",
-                        &mut ck.double_click,
-                        accent,
-                    )
-                },
-                |ui| {
-                    toggle_cell(
-                        ui,
-                        ic::PRIME,
-                        "Priming",
-                        "Hold R, 2x L",
-                        "Hold right click and double-click left to turn the right clicker on or off. \
-                         The hotkey still works too. Manual blockhitting (holding right while \
-                         clicking left) can set it off.",
-                        &mut ck.priming,
-                        accent,
-                    )
-                },
-            );
-        }
-
-        if warn {
-            self.humanize_warn = Some(is_left);
-        }
-        if arm_susp {
-            self.rebind = Some(RebindTarget::Clicker { is_left, slot: BindSlot::Suspend });
-            self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
-        } else if arm_hot {
-            self.rebind = Some(RebindTarget::Clicker { is_left, slot: BindSlot::Hotkey });
-            self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
-        } else if arm_trig {
-            self.rebind = Some(RebindTarget::Clicker { is_left, slot: BindSlot::Trigger });
-            self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
-        }
-    }
-
-    fn sounds_tab(&mut self, ui: &mut egui::Ui) {
-        let accent = self.accent;
-        option_row(ui, ic::VOLUME, "Click sounds", "Play a sound on every click", accent, |ui| {
-            toggle(ui, &mut self.sounds_on, accent);
-        });
-        ui.add_space(12.0);
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(cap("SOUND PACK", MUT));
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                for (p, name, glyph) in [
-                    (Pack::Default, "Default", ic::DISC),
-                    (Pack::Custom, "Load custom .wav", ic::UPLOAD),
-                ] {
-                    let sel = self.pack == p;
-                    let col = if sel { accent } else { MUT };
-                    let r = egui::Frame::default()
-                        .fill(if sel { PANEL2 } else { PANEL })
-                        .stroke(if sel { Stroke::new(1.0, accent) } else { Stroke::NONE })
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(iconrt(glyph, 14.0, col));
-                                ui.label(RichText::new(name).size(13.0).color(col));
-                            });
-                        });
-                    if r.response.interact(Sense::click()).clicked() {
-                        match p {
-                            Pack::Default => self.pack = Pack::Default,
-                            Pack::Custom => {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("WAV audio", &["wav"])
-                                    .set_title("Choose click sound")
-                                    .pick_file()
-                                {
-                                    match std::fs::read(&path) {
-                                        Ok(bytes) if audio::validate_wav(&bytes).is_ok() => {
-                                            if let Some(a) = &self.audio {
-                                                a.set_custom(bytes);
-                                            }
-                                            self.custom_wav = Some(path);
-                                            self.pack = Pack::Custom;
-                                            self.last_pack = Pack::Custom;
-                                        }
-                                        _ => {} // unreadable / not a decodable wav: keep current
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        });
-        ui.add_space(12.0);
-        row_frame().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                icon_box(ui, ic::SLIDERS, accent);
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Volume").size(13.5).color(TXT));
-                        ui.label(
-                            semibold(&format!("{}%", self.volume as i32), 12.0, MUT),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    single_slider(ui, &mut self.volume, 0.0, 100.0, accent);
-                });
-            });
-        });
-        ui.add_space(10.0);
-        two_col(
-            ui,
-            |ui| {
-                option_row(ui, ic::SPLIT, "Separate press / release", "Two-stage sound", accent, |ui| {
-                    toggle(ui, &mut self.separate, accent);
-                })
-            },
-            |ui| {
-                option_row(ui, ic::WAVEFORM, "Pitch variance", "Less robotic", accent, |ui| {
-                    toggle(ui, &mut self.pitch_var, accent);
-                })
-            },
-        );
-        ui.add_space(12.0);
-        if accent_button(ui, ic::PLAY, "Preview click", accent, PANEL2).clicked() {
-            if let Some(a) = &self.audio {
-                a.preview();
-            }
-        }
-    }
-
-    /// shown in-app rather than in a native dialog: it has to be impossible to miss and impossible
-    /// to crash on.
-    fn crash_banner(&mut self, ui: &mut egui::Ui) {
-        let Some(note) = self.crash_note.clone() else {
-            return;
-        };
-        let accent = self.accent;
-        let mut dismiss = false;
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(cap("LAST RUN DID NOT EXIT CLEANLY", accent));
-            ui.add_space(4.0);
-            ui.label(RichText::new(note.as_str()).size(10.5).color(MUT));
-            ui.add_space(8.0);
-            if modal_btn(ui, "Copy details and dismiss", accent, true) {
-                ui.ctx().copy_text(note.clone());
-                dismiss = true;
-            }
-        });
-        if dismiss {
-            self.crash_note = None;
-        }
-        ui.add_space(12.0);
-    }
-
-    fn blockhit_tab(&mut self, ui: &mut egui::Ui) {
-        let accent = self.accent;
-        let listening = self.rebind == Some(RebindTarget::BlockHit);
-        let hotkey = self.blockhit.hotkey.clone();
-        let mut arm = false;
-
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.horizontal(|ui| {
-                ui.label(cap("BLOCK HIT", accent));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    toggle(ui, &mut self.blockhit.enabled, accent);
-                });
-            });
-            ui.label(
-                RichText::new("Blocks with the sword right after a hit, then releases before the next one.")
-                    .size(11.0)
-                    .color(MUT),
-            );
-            ui.add_space(10.0);
-
-            ui.horizontal(|ui| {
-                ui.label(cap("DELAY AFTER HIT", MUT));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(semibold(
-                        &format!("{:.0} - {:.0} ms", self.blockhit.min_delay, self.blockhit.max_delay),
-                        13.0,
-                        accent,
-                    ));
-                });
-            });
-            dual_range_ms(
-                ui,
-                &mut self.blockhit.min_delay,
-                &mut self.blockhit.max_delay,
-                0.0,
-                200.0,
-                accent,
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.label(cap("BLOCK HOLD", MUT));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(semibold(
-                        &format!("{:.0} - {:.0} ms", self.blockhit.min_hold, self.blockhit.max_hold),
-                        13.0,
-                        accent,
-                    ));
-                });
-            });
-            dual_range_ms(
-                ui,
-                &mut self.blockhit.min_hold,
-                &mut self.blockhit.max_hold,
-                10.0,
-                400.0,
-                accent,
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.label(cap("CHANCE PER HIT", MUT));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(semibold(&format!("{:.0}%", self.blockhit.chance), 13.0, accent));
-                });
-            });
-            single_slider(ui, &mut self.blockhit.chance, 0.0, 100.0, accent);
-            self.blockhit.chance = self.blockhit.chance.round();
-        });
-
-        ui.add_space(12.0);
-        two_col(
-            ui,
-            |ui| {
-                option_row(ui, ic::KEYBOARD, "Toggle hotkey", "Click to rebind", accent, |ui| {
-                    if bind_chip(ui, &hotkey, listening, accent) {
-                        arm = true;
-                    }
-                })
-            },
-            |ui| {
-                option_row(ui, ic::GAMEPAD, "Only in-game", "Off = any window", accent, |ui| {
-                    toggle(ui, &mut self.blockhit.only_ingame, accent);
-                })
-            },
-        );
-        if arm {
-            self.rebind = Some(RebindTarget::BlockHit);
-            self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
-        }
-    }
-
-    fn settings_tab(&mut self, ui: &mut egui::Ui) {
-        let accent = self.accent;
-        let panic_listening = self.rebind == Some(RebindTarget::Panic);
-        let panic_label = self.panic_key.clone();
-        let mut arm_panic = false;
-        let taskbar_listening = self.rebind == Some(RebindTarget::Taskbar);
-        let taskbar_label = self.taskbar_key.clone();
-        let mut arm_taskbar = false;
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(iconrt(ic::PALETTE, 14.0, MUT));
-                ui.label(cap("ACCENT", MUT));
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                for c in [
-                    Color32::from_rgb(216, 242, 74),
-                    Color32::from_rgb(93, 214, 240),
-                    Color32::from_rgb(255, 122, 209),
-                    Color32::from_rgb(155, 140, 255),
-                    Color32::from_rgb(255, 139, 74),
-                ] {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                    ui.painter().rect_filled(rect, CornerRadius::same(8), c);
-                    if self.accent == c {
-                        ui.painter().rect_stroke(
-                            rect.expand(3.0),
-                            CornerRadius::same(11),
-                            Stroke::new(2.0, c),
-                            StrokeKind::Outside,
-                        );
-                    }
-                    if resp.clicked() {
-                        self.accent = c;
-                    }
-                }
-            });
-        });
-        ui.add_space(12.0);
-        two_col(
-            ui,
-            |ui| {
-                option_row(ui, ic::POWER, "Start with system", "", accent, |ui| {
-                    toggle(ui, &mut self.start_system, accent);
-                })
-            },
-            |ui| {
-                option_row(ui, ic::TRAY, "Close to tray", "", accent, |ui| {
-                    toggle(ui, &mut self.tray, accent);
-                })
-            },
-        );
-        ui.add_space(10.0);
-        two_col(
-            ui,
-            |ui| {
-                option_row(ui, ic::ZAP, "Panic key", "", accent, |ui| {
-                    if bind_chip(ui, &panic_label, panic_listening, accent) {
-                        arm_panic = true;
-                    }
-                })
-            },
-            |ui| {
-                option_row(ui, ic::REFRESH, "Auto-update", "", accent, |ui| {
-                    toggle(ui, &mut self.autoupdate, accent);
-                })
-            },
-        );
-        if arm_panic {
-            self.rebind = Some(RebindTarget::Panic);
-            self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
-        }
-        ui.add_space(10.0);
-        two_col(
-            ui,
-            |ui| {
-                option_row(
-                    ui,
-                    ic::EYE_OFF,
-                    "Hide from capture",
-                    "Invisible to screen share",
-                    accent,
-                    |ui| {
-                        toggle(ui, &mut self.screen_hide, accent);
-                    },
-                )
-            },
-            |ui| {
-                option_row(ui, ic::KEYBOARD, "Taskbar hide key", "Toggles taskbar", accent, |ui| {
-                    if bind_chip(ui, &taskbar_label, taskbar_listening, accent) {
-                        arm_taskbar = true;
-                    }
-                })
-            },
-        );
-        if arm_taskbar {
-            self.rebind = Some(RebindTarget::Taskbar);
-            self.rebind_armed_at = ui.ctx().cumulative_frame_nr();
-        }
-
-        ui.add_space(12.0);
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(cap("ABOUT", MUT));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(12.0).color(MUT));
-                });
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                link_chip(
-                    ui,
-                    egui::include_image!("../assets/icons/github.svg"),
-                    "GitHub",
-                    "https://github.com/center2055/CitronClicker",
-                    accent,
-                );
-                link_chip(
-                    ui,
-                    egui::include_image!("../assets/icons/discord.svg"),
-                    "Discord",
-                    "https://discord.gg/f7JTg86r8A",
-                    accent,
-                );
-                link_chip(
-                    ui,
-                    egui::include_image!("../assets/icons/kofi.svg"),
-                    "Ko-fi",
-                    "https://ko-fi.com/center2055",
-                    accent,
-                );
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Image::new(egui::include_image!("../assets/icons/bitcoin.svg"))
-                        .fit_to_exact_size(Vec2::splat(15.0))
-                        .tint(MUT),
-                );
-                ui.add_space(7.0);
-                ui.label(RichText::new(BTC_ADDR).size(10.5).color(MUT));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let copied = self
-                        .btc_copied
-                        .is_some_and(|t| t.elapsed().as_secs_f32() < 1.5);
-                    if mini_btn(ui, if copied { "Copied!" } else { "Copy" }, accent) {
-                        ui.ctx().copy_text(BTC_ADDR.to_string());
-                        self.btc_copied = Some(std::time::Instant::now());
-                    }
-                    if copied {
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(300));
-                    }
-                });
-            });
-        });
-    }
-
-    fn humanize_modal(&mut self, ctx: &egui::Context) {
-        let is_left = match self.humanize_warn {
-            Some(v) => v,
-            None => return,
-        };
-        let accent = self.accent;
-        let mut keep = false;
-        let mut disable = false;
-        // egui::Modal keeps its content the top interactable layer, so a click on the dim area
-        // can't bury the buttons (the old scrim+card approach could).
-        let resp = egui::Modal::new(egui::Id::new("hz_modal"))
-            .frame(
-                egui::Frame::default()
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0, accent))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(20)),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.horizontal(|ui| {
-                    ui.label(iconrt(ic::ZAP, 18.0, accent));
-                    ui.add_space(2.0);
-                    ui.label(semibold("Disable humanization?", 16.0, TXT));
-                });
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(
-                        "A perfectly periodic clicker is more effective \u{2014} but far \
-                         easier to detect. Some servers' anti-cheat can flag the regular \
-                         timing and ban your account. Humanized timing is strongly \
-                         recommended.",
-                    )
-                    .size(12.5)
-                    .color(MUT),
-                );
-                ui.add_space(16.0);
-                ui.columns(2, |c| {
-                    if modal_btn(&mut c[0], "Keep humanized", accent, true) {
-                        keep = true;
-                    }
-                    if modal_btn(&mut c[1], "Disable anyway", MUT, false) {
-                        disable = true;
-                    }
-                });
-            });
-        // click the dim backdrop or press escape = cancel (keep humanized)
-        if resp.should_close() {
-            keep = true;
-        }
-        if keep {
-            self.humanize_warn = None;
-        }
-        if disable {
-            if is_left {
-                self.left.humanize = false;
-            } else {
-                self.right.humanize = false;
-            }
-            self.humanize_warn = None;
-        }
-    }
-}
-
-fn accent_button(
-    ui: &mut egui::Ui,
-    glyph: char,
-    label: &str,
-    accent: Color32,
-    fill: Color32,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-    ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::new(13.5, egui::FontFamily::Name("semibold".into())),
-        accent,
-    );
-    let total = 18.0 + 8.0 + galley.size().x;
-    let sx = rect.center().x - total / 2.0;
-    let y = rect.center().y;
-    paint_icon(ui.painter(), Pos2::new(sx + 9.0, y), glyph, 16.0, accent);
-    ui.painter()
-        .galley(Pos2::new(sx + 26.0, y - galley.size().y / 2.0), galley, accent);
-    resp
-}
-
-fn win_btn(ui: &mut egui::Ui, glyph: char) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    let col = if resp.hovered() { TXT } else { MUT };
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(7), PANEL2);
-    }
-    paint_icon(ui.painter(), rect.center(), glyph, 16.0, col);
-    resp
-}
-
-fn status_pill(ui: &mut egui::Ui, active: bool, accent: Color32) {
-    let (label, col) = if active {
-        ("INJECTED", accent)
-    } else {
-        ("WAITING FOR MC", MUT)
-    };
-    egui::Frame::default()
-        .fill(PANEL2)
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new(label).size(12.0).color(col).extra_letter_spacing(1.0));
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, col);
-            });
-        });
 }

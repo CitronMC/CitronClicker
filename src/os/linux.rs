@@ -245,6 +245,11 @@ pub fn jitter_move(dx: i32, dy: i32) {
     ]);
 }
 
+/// macro key presses aren't wired up here yet: the virtual device only declares mouse buttons, so a
+/// keyboard key needs its own capabilities before uinput will accept it
+pub fn key_down(_vk: i32) {}
+pub fn key_up(_vk: i32) {}
+
 pub fn key_held(vk: i32) -> bool {
     match vk {
         0 => return false,

@@ -15,6 +15,14 @@ struct Asset {
     browser_download_url: String,
 }
 
+/// the version staged over this exe during this run, once there is one. the ui shows a
+/// "restart to update" line from it.
+static STAGED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn staged() -> Option<String> {
+    STAGED.lock().ok().and_then(|s| s.clone())
+}
+
 /// delete the renamed old binary left by a previous update. always safe to call.
 pub fn startup_cleanup() {
     if let Ok(exe) = std::env::current_exe() {
@@ -76,6 +84,9 @@ fn check_and_stage() -> Option<()> {
     // renaming a running exe is legal on windows, but it lands seconds after launch, so log it to
     // rule it out of any "closed itself shortly after opening" report
     crate::log_event(&format!("update: staged {} for next launch", release.tag_name));
+    if let Ok(mut s) = STAGED.lock() {
+        *s = Some(latest.to_string());
+    }
     Some(())
 }
 

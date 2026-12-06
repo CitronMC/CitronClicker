@@ -10,7 +10,7 @@ impl TrayManager {
         // no native menu, we draw our own themed one on right-click (see main.rs)
         let icon = Icon::from_rgba(rgba, w, h).ok()?;
         let tray = TrayIconBuilder::new()
-            .with_tooltip("Citron v2")
+            .with_tooltip("Citron")
             .with_icon(icon)
             .build()
             .ok()?;

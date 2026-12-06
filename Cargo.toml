@@ -1,12 +1,11 @@
 [package]
 name = "citron_v2"
-version = "2.5.0"
+version = "3.0.0"
 edition = "2024"
 
 [dependencies]
 eframe = { version = "0.34.3", features = ["persistence"] }
-egui_extras = { version = "0.34", features = ["svg"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rfd = "0.17.2"
 rodio = { version = "0.22.2", default-features = false, features = ["playback", "wav"] }
 serde = { version = "1", features = ["derive"] }
