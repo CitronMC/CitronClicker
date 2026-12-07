@@ -714,27 +714,159 @@ pub fn list_row(ui: &mut Ui, name: &str, on: bool, selected: bool, key: Option<&
 }
 
 /// the citron wordmark: "citr", a citrus slice in the accent for the o, "n", and a small v3 tag
-pub fn wordmark(ui: &mut Ui, accent: Color32) {
-    let font = title_sb(22.0);
-    let w1 = text_width(ui, "citr", font.clone());
-    let w2 = text_width(ui, "n", font.clone());
-    let tag_w = text_width(ui, "v3", mono(10.5)) + 10.0;
-    let slice = 17.0;
-    let total = w1 + slice + 2.0 + w2 + 8.0 + tag_w;
-    let (r, _) = ui.allocate_exact_size(Vec2::new(total, 30.0), Sense::hover());
-    let y = r.center().y;
-    text(ui, Pos2::new(r.left(), y), Align2::LEFT_CENTER, "citr", font.clone(), TEXT);
-    let c = Pos2::new(r.left() + w1 + 1.0 + slice / 2.0, y + 2.0);
-    let p = ui.painter();
-    let st = Stroke::new(1.9_f32, accent);
-    p.circle_stroke(c, 7.3, st);
-    for i in 0..6 {
-        let a = std::f32::consts::TAU * i as f32 / 6.0 - std::f32::consts::FRAC_PI_2;
-        p.line_segment([c, c + Vec2::angled(a) * 6.4], Stroke::new(1.5_f32, accent));
+/// artwork drawn from a file rather than from shapes: the citron fruit and the brand icons
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Art {
+    Fruit,
+    Github,
+    Discord,
+    Kofi,
+    Bitcoin,
+}
+
+impl Art {
+    /// the colour each brand asks for. github's mark is black on light, white on dark.
+    pub fn brand(self) -> Color32 {
+        match self {
+            Art::Fruit | Art::Github => TEXT,
+            Art::Discord => Color32::from_rgb(0x58, 0x65, 0xF2),
+            Art::Kofi => Color32::from_rgb(0xFF, 0x5E, 0x5B),
+            Art::Bitcoin => Color32::from_rgb(0xF7, 0x93, 0x1A),
+        }
     }
-    let nx = r.left() + w1 + slice + 2.0;
-    text(ui, Pos2::new(nx, y), Align2::LEFT_CENTER, "n", font, TEXT);
-    let tr = Rect::from_min_size(Pos2::new(nx + w2 + 8.0, y - 7.0), Vec2::new(tag_w, 16.0));
-    p.rect_filled(tr, CornerRadius::same(5), alpha(accent, 0.13));
+
+    /// width over height of the drawn shape
+    pub fn aspect(self) -> f32 {
+        match self {
+            Art::Fruit => FRUIT_CROP[2] as f32 / FRUIT_CROP[3] as f32,
+            _ => 1.0,
+        }
+    }
+}
+
+/// the fruit inside citron_fruit.png: x, y, w, h. the slice is the bottom w×w of it, the leaves
+/// stand on top.
+const FRUIT_CROP: [u32; 4] = [43, 22, 114, 156];
+
+/// white artwork rendered at exactly `px` physical pixels, so it's drawn 1:1 instead of being
+/// scaled on the gpu. cached per size; tinted when painted.
+fn art_texture(ctx: &egui::Context, art: Art, px: [usize; 2]) -> Option<egui::TextureHandle> {
+    let id = Id::new(("art", art, px));
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(t);
+    }
+    let [w, h] = px;
+    if w == 0 || h == 0 || w > 1024 || h > 1024 {
+        return None;
+    }
+    let rgba: Vec<u8> = match art {
+        Art::Fruit => {
+            let img = image::load_from_memory(include_bytes!("../assets/citron_fruit.png")).ok()?.to_rgba8();
+            let [x, y, cw, ch] = FRUIT_CROP;
+            let crop = image::imageops::crop_imm(&img, x, y, cw, ch).to_image();
+            let small = image::imageops::resize(&crop, w as u32, h as u32, image::imageops::FilterType::Lanczos3);
+            // only the coverage matters: white, with the art's alpha
+            small.pixels().flat_map(|p| [255, 255, 255, p[3]]).collect()
+        }
+        _ => {
+            let svg: &[u8] = match art {
+                Art::Github => include_bytes!("../assets/icons/github.svg"),
+                Art::Discord => include_bytes!("../assets/icons/discord.svg"),
+                Art::Kofi => include_bytes!("../assets/icons/kofi.svg"),
+                _ => include_bytes!("../assets/icons/bitcoin.svg"),
+            };
+            let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
+            let mut pix = resvg::tiny_skia::Pixmap::new(w as u32, h as u32)?;
+            let size = tree.size();
+            let scale = (w as f32 / size.width()).min(h as f32 / size.height());
+            resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pix.as_mut());
+            // premultiplied white is just the alpha in every channel
+            pix.pixels().iter().flat_map(|p| [255, 255, 255, p.alpha()]).collect()
+        }
+    };
+    let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    let tex = ctx.load_texture(format!("art-{art:?}-{w}x{h}"), image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+/// paint artwork `h` points tall with its left edge at `left` and its middle at `cy`, snapped to
+/// whole pixels so it stays sharp. returns where it went.
+pub fn paint_art(ui: &Ui, art: Art, left: f32, cy: f32, h: f32, tint: Color32) -> Rect {
+    let ppp = ui.ctx().pixels_per_point();
+    let hp = (h * ppp).round().max(1.0);
+    let wp = (h * art.aspect() * ppp).round().max(1.0);
+    let x = (left * ppp).round() / ppp;
+    let y = ((cy - h / 2.0) * ppp).round() / ppp;
+    let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(wp / ppp, hp / ppp));
+    if let Some(tex) = art_texture(ui.ctx(), art, [wp as usize, hp as usize]) {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter().image(tex.id(), rect, uv, tint);
+    }
+    rect
+}
+
+/// "citron" with the fruit from the original logo standing in for the o: the slice sits on the
+/// baseline a little taller than the lowercase letters, the leaves reach up past them
+pub fn wordmark(ui: &mut Ui, accent: Color32) {
+    let size = 22.0;
+    let font = title_sb(size);
+    let citr = ui.painter().layout_no_wrap("citr".into(), font.clone(), TEXT);
+    let n = ui.painter().layout_no_wrap("n".into(), font.clone(), TEXT);
+    let baseline = citr.rows.first().and_then(|r| r.glyphs.first().map(|g| r.pos.y + g.pos.y)).unwrap_or(size * 0.8);
+    // schibsted's x-height is 0.53 em; the original slice is 1.17 of it across
+    let xh = 0.53 * size;
+    let d = 1.17 * xh;
+    let fruit_h = d / Art::Fruit.aspect();
+    let tag_w = text_width(ui, "v3", mono(10.5)) + 10.0;
+    let (gap_l, gap_r) = (1.5, 2.5);
+    let total = citr.size().x + gap_l + d + gap_r + n.size().x + 8.0 + tag_w;
+    let (r, _) = ui.allocate_exact_size(Vec2::new(total, 30.0), Sense::hover());
+    // the text is centred on the row like everywhere else; everything else hangs off its baseline
+    let top = r.center().y - citr.size().y / 2.0;
+    let base = top + baseline;
+    let p = ui.painter();
+    p.galley(Pos2::new(r.left(), top), citr.clone(), TEXT);
+    // the slice's middle sits on the middle of the x-height; the png has the leaves above it
+    let slice_cy = base - xh / 2.0;
+    let fruit_top = slice_cy + d / 2.0 - fruit_h;
+    paint_art(ui, Art::Fruit, r.left() + citr.size().x + gap_l, fruit_top + fruit_h / 2.0, fruit_h, accent);
+    let nx = r.left() + citr.size().x + gap_l + d + gap_r;
+    ui.painter().galley(Pos2::new(nx, top), n.clone(), TEXT);
+    let tr = Rect::from_min_size(Pos2::new(nx + n.size().x + 8.0, base - 12.0), Vec2::new(tag_w, 16.0));
+    ui.painter().rect_filled(tr, CornerRadius::same(5), alpha(accent, 0.13));
     text(ui, tr.center(), Align2::CENTER_CENTER, "v3", mono(10.5), accent);
+}
+
+/// a row in a list of links: brand icon, name, a quiet detail, and on the right either an arrow
+/// (it opens something) or a word (it does something here). the hover wash reaches past the
+/// content so the icon lines up with the card's other text.
+pub fn link_row(ui: &mut Ui, art: Art, name: &str, detail: &str, detail_mono: bool, action: Option<&str>) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 31.0), Sense::click());
+    let hov = anim(ui, resp.id.with("h"), resp.hovered());
+    let p = ui.painter();
+    if hov > 0.0 {
+        p.rect_filled(rect.expand2(Vec2::new(8.0, 1.0)), CornerRadius::same(8), alpha(RAISED, hov));
+    }
+    let cy = rect.center().y;
+    paint_art(ui, art, rect.left(), cy, 17.0, art.brand());
+    let nr = text(ui, Pos2::new(rect.left() + 30.0, cy), Align2::LEFT_CENTER, name, medium(13.0), TEXT);
+    let font = if detail_mono { mono(10.5) } else { body(12.0) };
+    text(ui, Pos2::new(nr.right() + 10.0, cy + 0.5), Align2::LEFT_CENTER, detail, font, SUB);
+    let ink = lerp(SUB, TEXT, hov);
+    match action {
+        Some(word) => {
+            text(ui, Pos2::new(rect.right(), cy), Align2::RIGHT_CENTER, word, body(12.5), ink);
+        }
+        None => {
+            // an arrow out to the top right: it leaves the app
+            let c = Pos2::new(rect.right() - 5.0, cy);
+            let st = Stroke::new(1.5_f32, ink);
+            let (a, b) = (c + Vec2::new(-4.0, 4.0), c + Vec2::new(4.0, -4.0));
+            p.line_segment([a, b], st);
+            p.line_segment([b, b + Vec2::new(-5.5, 0.0)], st);
+            p.line_segment([b, b + Vec2::new(0.0, 5.5)], st);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

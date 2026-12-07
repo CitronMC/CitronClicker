@@ -12,9 +12,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Media::timeBeginPeriod;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -565,9 +566,118 @@ fn minecraft_window() -> HWND {
     found
 }
 
+/// a java minecraft that's running: the folder it keeps options.txt in and the version it was
+/// launched as, when the launcher says
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningJava {
+    pub game_dir: std::path::PathBuf,
+    pub version: Option<String>,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(process: windows_sys::Win32::Foundation::HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret_len: *mut u32) -> i32;
+}
+
+/// the command line another process was started with (windows 8.1+)
+fn process_command_line(pid: u32) -> Option<String> {
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut len = 0u32;
+        NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, ptr::null_mut(), 0, &mut len);
+        let mut out = None;
+        if len >= 16 && len < 1 << 20 {
+            // a UNICODE_STRING followed by its text; u64s keep the pointer in it aligned
+            let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+            if NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), len, &mut len) >= 0 {
+                let bytes = buf.as_ptr() as *const u8;
+                let n = *(bytes as *const u16) as usize / 2;
+                let text = *(bytes.add(8) as *const *const u16);
+                if !text.is_null() {
+                    out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(text, n)));
+                }
+            }
+        }
+        CloseHandle(h);
+        out
+    }
+}
+
+/// the working directory of another 64-bit process, read out of its process parameters. launchers
+/// that hand the game its arguments some other way (prism, multimc) still start it in its folder.
+fn process_cwd(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let read = |addr: usize, out: *mut u8, n: usize| -> bool {
+            let mut got = 0usize;
+            ReadProcessMemory(h, addr as *const _, out.cast(), n, &mut got) != 0 && got == n
+        };
+        let mut out = None;
+        // PROCESS_BASIC_INFORMATION: the peb's address is its second field
+        let mut pbi = [0usize; 6];
+        if NtQueryInformationProcess(h, 0, pbi.as_mut_ptr().cast(), std::mem::size_of_val(&pbi) as u32, ptr::null_mut()) >= 0 {
+            let peb = pbi[1];
+            let mut params = 0usize;
+            // peb+0x20: ProcessParameters; +0x38 there: CurrentDirectory.DosPath (UNICODE_STRING)
+            if peb != 0 && read(peb + 0x20, (&mut params as *mut usize).cast(), 8) && params != 0 {
+                let mut us = [0usize; 2];
+                if read(params + 0x38, us.as_mut_ptr().cast(), 16) {
+                    let n = (us[0] & 0xFFFF) / 2;
+                    let mut text = vec![0u16; n];
+                    if n > 0 && n < 4096 && read(us[1], text.as_mut_ptr().cast(), n * 2) {
+                        out = Some(String::from_utf16_lossy(&text));
+                    }
+                }
+            }
+        }
+        CloseHandle(h);
+        out
+    }
+}
+
+/// the java game running now, if any. its options.txt is the one that matters, whichever launcher
+/// started it. looked up once per game process and kept.
+pub fn running_java() -> Option<RunningJava> {
+    static CACHE: Mutex<Option<(u32, Option<RunningJava>)>> = Mutex::new(None);
+    let hwnd = minecraft_window();
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return None;
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((p, found)) = cache.as_ref() {
+        if *p == pid {
+            return found.clone();
+        }
+    }
+    let pname = foreground_process_name(hwnd).to_lowercase();
+    let found = if pname == "java" || pname == "javaw" {
+        let cmd = process_command_line(pid).unwrap_or_default();
+        let version = crate::macros::arg_after(&cmd, "--version");
+        crate::macros::arg_after(&cmd, "--gameDir")
+            .or_else(|| process_cwd(pid))
+            .map(|d| RunningJava { game_dir: d.trim_end_matches(['\\', '/']).into(), version })
+    } else {
+        None
+    };
+    *cache = Some((pid, found.clone()));
+    found
+}
+
 /// which minecraft the badge is talking about: its window title on one line, the edition and
-/// process on the next. none when no game window is up (running or not, focused or not, unlike
-/// is_minecraft_active which the clicker uses).
+/// process on the next, then the game's folder for java. none when no game window is up (running
+/// or not, focused or not, unlike is_minecraft_active which the clicker uses).
 pub fn minecraft_label() -> Option<String> {
     let hwnd = minecraft_window();
     if hwnd.is_null() {
@@ -597,6 +707,12 @@ pub fn minecraft_label() -> Option<String> {
     if !detail.is_empty() {
         s.push('\n');
         s.push_str(&detail.join(", "));
+    }
+    if edition == "Java" {
+        if let Some(j) = running_java() {
+            s.push('\n');
+            s.push_str(&j.game_dir.display().to_string());
+        }
     }
     Some(s)
 }

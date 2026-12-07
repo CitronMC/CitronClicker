@@ -30,6 +30,14 @@ pub fn take_wheel() -> i32 {
 pub fn minecraft_label() -> Option<String> {
     None
 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningJava {
+    pub game_dir: std::path::PathBuf,
+    pub version: Option<String>,
+}
+pub fn running_java() -> Option<RunningJava> {
+    None
+}
 pub fn cursor_visible() -> bool {
     false
 }

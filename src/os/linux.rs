@@ -280,6 +280,15 @@ pub fn take_wheel() -> i32 {
 pub fn minecraft_label() -> Option<String> {
     None
 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningJava {
+    pub game_dir: std::path::PathBuf,
+    pub version: Option<String>,
+}
+// minecraft isn't detected on linux yet, so there's no running game to ask
+pub fn running_java() -> Option<RunningJava> {
+    None
+}
 
 pub fn key_held(vk: i32) -> bool {
     match vk {

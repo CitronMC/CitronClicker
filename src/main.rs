@@ -689,7 +689,9 @@ impl CitronApp {
             bg_note: None,
             screen_applied: None,
         };
-        if let Some(storage) = cc.storage {
+        // `--preview --fresh` starts from the defaults instead of the saved config
+        let fresh = preview() && std::env::args().any(|a| a == "--fresh");
+        if let (Some(storage), false) = (cc.storage, fresh) {
             if let Some(cfg) = eframe::get_value::<Config>(storage, "config") {
                 app.apply(cfg);
             }
@@ -723,6 +725,51 @@ impl CitronApp {
         }
         if preview() && args.iter().any(|a| a == "--fake-update") {
             app.update_ready = Some("3.0.1".into());
+        }
+        // in-game testing: `--bind <macro id>=<key>` turns a macro on with that trigger,
+        // `--bind blockhit=<key>` does the same for blockhit, `--bind left=<key>` only sets the
+        // left clicker's toggle (it starts off), and `--afk-left` makes it click without a hold.
+        // preview only, so none of it is ever saved.
+        if preview() {
+            // `--custom "slot 2;attack;wait 60-70;slot 1"` adds a custom macro (ids custom-1, ...)
+            for (i, a) in args.iter().enumerate() {
+                let Some(src) = (a == "--custom").then(|| args.get(i + 1)).flatten() else { continue };
+                match macros::parse_script(&src.replace(';', "
+")) {
+                    Ok(steps) => {
+                        let mut m = macros::new_custom(&app.macros);
+                        m.script = macros::to_script(&steps);
+                        m.steps = steps;
+                        app.macros.push(m);
+                    }
+                    Err(e) => log_event(&format!("--custom: {e}")),
+                }
+            }
+            for (i, a) in args.iter().enumerate() {
+                let Some((id, key)) = (a == "--bind").then(|| args.get(i + 1)).flatten().and_then(|v| v.split_once('=')) else {
+                    continue;
+                };
+                match id {
+                    "blockhit" => {
+                        app.blockhit.hotkey = key.into();
+                        app.blockhit.enabled = true;
+                    }
+                    "left" | "right" => {
+                        let ck = if id == "left" { &mut app.left } else { &mut app.right };
+                        ck.hotkey = key.into();
+                        ck.enabled = false;
+                    }
+                    _ => {
+                        if let Some(m) = app.macros.iter_mut().find(|m| m.id == id) {
+                            m.key = key.into();
+                            m.enabled = true;
+                        }
+                    }
+                }
+            }
+            if args.iter().any(|a| a == "--afk-left") {
+                app.left.afk = true;
+            }
         }
         if let Some(p) = arg("--bg") {
             app.background.kind = BgKind::Image;
@@ -882,7 +929,7 @@ impl CitronApp {
                     .iter()
                     .map(|s| match s {
                         macros::Step::Slot { role, .. } => {
-                            MacroStep::Key(m.roles.get(*role).map(|r| self.hotbar_vk(r.slot)).unwrap_or(0))
+                            MacroStep::Hotbar(m.roles.get(*role).map(|r| self.hotbar_vk(r.slot)).unwrap_or(0))
                         }
                         macros::Step::Attack { .. } => MacroStep::Attack,
                         macros::Step::Use { .. } => MacroStep::Use,
@@ -890,7 +937,7 @@ impl CitronApp {
                         macros::Step::Spam { count, min, max, .. } => {
                             MacroStep::Spam { count: *count, min: *min, max: max.max(*min) }
                         }
-                        macros::Step::Hotbar { slot } => MacroStep::Key(self.hotbar_vk(*slot)),
+                        macros::Step::Hotbar { slot } => MacroStep::Hotbar(self.hotbar_vk(*slot)),
                         macros::Step::Key { key } => MacroStep::Key(engine::vk_from_name(key)),
                     })
                     .collect(),

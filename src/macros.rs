@@ -580,6 +580,36 @@ fn key_from_bedrock(code: i32) -> Option<String> {
     )
 }
 
+/// the value after `flag` in a windows command line, quoted or not
+pub fn arg_after(cmd: &str, flag: &str) -> Option<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut any) = (false, false);
+    for ch in cmd.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    args.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        args.push(cur);
+    }
+    let i = args.iter().position(|a| a == flag)?;
+    args.get(i + 1).filter(|v| !v.is_empty() && !v.starts_with("--")).cloned()
+}
+
 /// where the game keeps its keys: java launchers each have their own .minecraft
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Edition {
@@ -626,6 +656,8 @@ pub fn options_candidates(edition: Edition) -> Vec<(std::path::PathBuf, String)>
     match edition {
         Edition::Java => {
             probe(&appdata, &[".minecraft", "options.txt"], "Minecraft Launcher");
+            // hmcl and pcl keep each version in its own folder
+            probe(&appdata, &[".minecraft", "versions", "*", "options.txt"], "Minecraft");
             probe(&appdata, &["Polyfrost", "OneClient", ".minecraft", "options.txt"], "OneClient");
             probe(&appdata, &["Polyfrost", "OneClient", "clusters", "*", "options.txt"], "OneClient");
             probe(&appdata, &["PrismLauncher", "instances", "*", ".minecraft", "options.txt"], "Prism Launcher");
@@ -719,6 +751,18 @@ mod tests {
         assert_eq!(hb[3].as_deref(), Some("F2"));
         assert_eq!(hb[4], None, "a key we can't press stays unset");
         assert_eq!(hb[8], None, "missing lines stay unset");
+    }
+
+    #[test]
+    fn finds_the_game_folder_in_a_launch_command() {
+        let cmd = r#""C:\jdk\bin\javaw.exe" -Xmx2G net.minecraft.client.main.Main --username Steve --version 1.21.11-Fabric --gameDir C:\Users\a\Music\.minecraft\versions\1.21.11-Fabric --assetsDir C:\x --versionType "HMCL 3.17.3""#;
+        assert_eq!(arg_after(cmd, "--gameDir").as_deref(), Some(r"C:\Users\a\Music\.minecraft\versions\1.21.11-Fabric"));
+        assert_eq!(arg_after(cmd, "--version").as_deref(), Some("1.21.11-Fabric"));
+        assert_eq!(arg_after(cmd, "--versionType").as_deref(), Some("HMCL 3.17.3"));
+        let quoted = r#"java --gameDir "C:\Program Files\Game Dir" --width 854"#;
+        assert_eq!(arg_after(quoted, "--gameDir").as_deref(), Some(r"C:\Program Files\Game Dir"));
+        assert_eq!(arg_after("java --gameDir --width 1", "--gameDir"), None);
+        assert_eq!(arg_after("java -jar x.jar", "--gameDir"), None);
     }
 
     #[test]

@@ -1106,7 +1106,25 @@ impl CitronApp {
     /// one with hotbar keys in it wins; with none found, the file is asked for.
     fn import_hotbar(&mut self, edition: macros::Edition) {
         let java = edition == macros::Edition::Java;
-        let found = macros::options_candidates(edition);
+        // the game that's running wins: that's the one the keys are for
+        let running = java
+            .then(os::running_java)
+            .flatten()
+            .map(|j| {
+                let name = j.version.clone().unwrap_or_else(|| {
+                    // an instance folder is named for the instance; ".minecraft" is just where it lives
+                    let mut parts = j.game_dir.iter().rev().map(|p| p.to_string_lossy().to_string());
+                    let last = parts.next().unwrap_or_default();
+                    if last.eq_ignore_ascii_case(".minecraft") || last.eq_ignore_ascii_case("minecraft") {
+                        parts.next().unwrap_or(last)
+                    } else {
+                        last
+                    }
+                });
+                (j.game_dir.join("options.txt"), format!("the running game ({name})"))
+            })
+            .filter(|(p, _)| macros::hotbar_from_options(p).is_some());
+        let found = running.into_iter().chain(macros::options_candidates(edition));
         let (path, source) = match found.into_iter().next() {
             Some((p, label)) => (p, label),
             None => {
@@ -1348,34 +1366,29 @@ impl CitronApp {
                 });
             });
             ui.add_space(4.0);
-            toggle_row(ui, "Update automatically", "Downloads in the background", &mut self.autoupdate, accent);
+            // a ready update takes the place of the switch, so the card never grows past its
+            // neighbour; the switch is back after the restart
             if let Some(v) = self.update_ready.clone() {
-                ui.add_space(8.0);
                 let mut restart = false;
-                egui::Frame::default()
-                    .fill(ui::alpha(AMBER, 0.09))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 3.0, AMBER);
-                            ui.label(RichText::new(format!("{v} is ready")).font(ui::body(12.5)).color(TEXT));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                restart = ui::button(ui, "Restart to update", true, AMBER).clicked();
-                            });
-                        });
+                ui.horizontal(|ui| {
+                    ui.set_height(40.0);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.0, AMBER);
+                    ui.label(RichText::new(format!("{v} is ready")).font(ui::body(13.0)).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        restart = ui::button(ui, "Restart to update", true, AMBER).clicked();
                     });
+                });
                 if restart {
                     self.restart_into_update(ui.ctx());
                 }
+            } else {
+                toggle_row(ui, "Update automatically", "Downloads in the background", &mut self.autoupdate, accent);
             }
-            // links and the address sit at the bottom of the card, however tall it gets
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                self.about_links(ui);
-            });
+            ui.add_space(6.0);
+            ui::hairline(ui);
+            ui.add_space(6.0);
+            self.about_links(ui);
         });
     }
 
@@ -1393,37 +1406,28 @@ impl CitronApp {
         }
     }
 
+    /// where to find citron and how to support it, one per row with the brand's own icon
     fn about_links(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.set_height(28.0);
-            let short = format!("{}…{}", &BTC_ADDR[..10], &BTC_ADDR[BTC_ADDR.len() - 6..]);
-            ui.label(RichText::new(format!("BTC  {short}")).font(ui::mono(10.5)).color(SUB))
-                .on_hover_text(BTC_ADDR);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let copied = self.btc_copied.is_some_and(|t| t.elapsed().as_secs_f32() < 1.5);
-                if ui::text_btn(ui, if copied { "Copied" } else { "Copy" }).clicked() {
-                    ui.ctx().copy_text(BTC_ADDR.to_string());
-                    self.btc_copied = Some(std::time::Instant::now());
-                }
-                if copied {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.set_height(30.0);
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for (name, url) in [
-                ("GitHub", "https://github.com/center2055/CitronClicker"),
-                ("Discord", "https://discord.gg/f7JTg86r8A"),
-                ("Ko-fi", "https://ko-fi.com/center2055"),
-            ] {
-                if ui::text_btn(ui, name).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (art, name, detail, url) in [
+            (ui::Art::Github, "GitHub", "center2055/CitronClicker", "https://github.com/center2055/CitronClicker"),
+            (ui::Art::Discord, "Discord", "Join the community", "https://discord.gg/f7JTg86r8A"),
+            (ui::Art::Kofi, "Ko-fi", "Buy me a coffee", "https://ko-fi.com/center2055"),
+        ] {
+            if ui::link_row(ui, art, name, detail, false, None).on_hover_text(url).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
-        });
-        ui::hairline(ui);
+        }
+        let copied = self.btc_copied.is_some_and(|t| t.elapsed().as_secs_f32() < 1.5);
+        let short = format!("{}…{}", &BTC_ADDR[..10], &BTC_ADDR[BTC_ADDR.len() - 6..]);
+        let btc = ui::link_row(ui, ui::Art::Bitcoin, "Bitcoin", &short, true, Some(if copied { "Copied" } else { "Copy" }));
+        if btc.on_hover_text(BTC_ADDR).clicked() {
+            ui.ctx().copy_text(BTC_ADDR.to_string());
+            self.btc_copied = Some(std::time::Instant::now());
+        }
+        if copied {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
     }
 
     // ------------------------------------------------------------------------- overlays, notes

@@ -85,8 +85,11 @@ pub struct BlockHitSnap {
 
 /// one step of a macro, already resolved to keys: the ui turns "switch to the axe" into the vk of
 /// whatever key that hotbar slot is bound to
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MacroStep {
+    /// a hotbar slot's key
+    Hotbar(i32),
+    /// any other key
     Key(i32),
     Attack,
     Use,
@@ -665,10 +668,47 @@ fn macro_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>) {
     }
 }
 
-/// the game reads input once a tick (50 ms) and handles hotbar keys before attack clicks, so
+/// split steps into bursts: the presses that go out together in one game tick. the game reads
+/// input once a tick (50 ms) and always handles slot keys before clicks, and only the last slot
+/// key of a tick counts, so a burst holds slot and other keys first, then at most one attack and
+/// one use. a step that the game would otherwise reorder or merge (a switch after a click, a
+/// second slot, the same click again) starts the next burst, a tick later. waits and spams stand
+/// on their own.
+fn bursts(steps: &[MacroStep]) -> Vec<Vec<MacroStep>> {
+    let mut out: Vec<Vec<MacroStep>> = Vec::new();
+    let mut cur: Vec<MacroStep> = Vec::new();
+    for s in steps {
+        let has = |f: &dyn Fn(&MacroStep) -> bool| cur.iter().any(f);
+        let click = |x: &MacroStep| matches!(x, MacroStep::Attack | MacroStep::Use);
+        let split = match s {
+            MacroStep::Wait(..) | MacroStep::Spam { .. } => true,
+            MacroStep::Hotbar(vk) => {
+                has(&click) || has(&|x: &MacroStep| matches!(x, MacroStep::Hotbar(v) if v != vk))
+            }
+            MacroStep::Key(vk) => has(&click) || has(&|x: &MacroStep| matches!(x, MacroStep::Key(v) if v == vk)),
+            MacroStep::Attack => has(&|x: &MacroStep| *x == MacroStep::Attack),
+            MacroStep::Use => has(&|x: &MacroStep| *x == MacroStep::Use),
+        };
+        if split && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        match s {
+            MacroStep::Wait(..) | MacroStep::Spam { .. } => out.push(vec![s.clone()]),
+            // the same slot twice in a row is one press
+            MacroStep::Hotbar(vk) if cur.contains(&MacroStep::Hotbar(*vk)) => {}
+            _ => cur.push(s.clone()),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// presses that belong together (switch, then hit) go out in one call: the same tick, whatever
 /// the frame rate. a wait is counted from the previous press, not from its release, and the
 /// default waits sit at 60-70 ms, which is never the same tick again and nearly always the next.
+/// two bursts with no wait between them are spaced the same way.
 fn run_macro(steps: &[MacroStep], sig: &EngineSignals, rng: &mut Rng) {
     let alive = || {
         sig.running.load(Ordering::Relaxed)
@@ -696,13 +736,17 @@ fn run_macro(steps: &[MacroStep], sig: &EngineSignals, rng: &mut Rng) {
     }
 
     let mut last_press: Option<Instant> = None;
-    let mut i = 0;
-    while i < steps.len() && alive() {
-        match &steps[i] {
+    // the previous burst pressed something and no wait has come since
+    let mut pressed_since_wait = false;
+    for burst in bursts(steps) {
+        if !alive() {
+            break;
+        }
+        match &burst[0] {
             MacroStep::Wait(min, max) => {
                 let from = last_press.unwrap_or_else(Instant::now);
                 wait_until(from + dur_ms(pick(*min, *max, rng)));
-                i += 1;
+                pressed_since_wait = false;
             }
             MacroStep::Spam { count, min, max } => {
                 for _ in 0..*count {
@@ -721,31 +765,27 @@ fn run_macro(steps: &[MacroStep], sig: &EngineSignals, rng: &mut Rng) {
                     thread::sleep(Duration::from_millis(hold as u64));
                     os::release_many(&[0x01]);
                 }
-                i += 1;
+                pressed_since_wait = true;
             }
             _ => {
-                // a burst: every press up to the next wait, in one call
-                let mut vks: Vec<i32> = Vec::new();
-                while i < steps.len() {
-                    match &steps[i] {
-                        MacroStep::Key(vk) => {
-                            if *vk != 0 && !vks.contains(vk) {
-                                vks.push(*vk);
-                            }
-                        }
-                        MacroStep::Attack => {
-                            if !vks.contains(&0x01) {
-                                vks.push(0x01);
-                            }
-                        }
-                        MacroStep::Use => {
-                            if !vks.contains(&0x02) {
-                                vks.push(0x02);
-                            }
-                        }
-                        _ => break,
+                if pressed_since_wait {
+                    // straight after another burst: a tick later, so the game sees them in order
+                    if let Some(t) = last_press {
+                        wait_until(t + dur_ms(pick(60.0, 70.0, rng)));
                     }
-                    i += 1;
+                }
+                let vks: Vec<i32> = burst
+                    .iter()
+                    .filter_map(|s| match s {
+                        MacroStep::Hotbar(vk) | MacroStep::Key(vk) => Some(*vk),
+                        MacroStep::Attack => Some(0x01),
+                        MacroStep::Use => Some(0x02),
+                        _ => None,
+                    })
+                    .filter(|vk| *vk != 0)
+                    .collect();
+                if vks.is_empty() {
+                    continue;
                 }
                 if vks.contains(&0x01) && !vks.contains(&0x02) && os::button_down(false) {
                     // attacks are dropped while an item is in use, and a right click let go in the
@@ -759,6 +799,7 @@ fn run_macro(steps: &[MacroStep], sig: &EngineSignals, rng: &mut Rng) {
                 }
                 os::press_many(&vks);
                 last_press = Some(Instant::now());
+                pressed_since_wait = true;
                 if vks.contains(&0x01) {
                     sig.left_click_seq.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1098,6 +1139,25 @@ fn edge(vk: i32, was: &mut bool, on_press: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bursts_keep_the_order_the_game_would_lose() {
+        use MacroStep::*;
+        let (s1, s2, s3) = (Hotbar(0x31), Hotbar(0x32), Hotbar(0x33));
+        // stun slam: switch+hit, wait, switch+hit, wait, switch
+        let b = bursts(&[s2.clone(), Attack, Wait(60.0, 70.0), s3.clone(), Attack, Wait(100.0, 100.0), s1.clone()]);
+        assert_eq!(b.len(), 5);
+        assert_eq!(b[0], vec![s2.clone(), Attack]);
+        assert_eq!(b[2], vec![s3.clone(), Attack]);
+        // a hit then a switch: the game would switch first inside one tick
+        assert_eq!(bursts(&[Attack, s2.clone()]), vec![vec![Attack], vec![s2.clone()]]);
+        // two different slots: only the higher one would count in one tick
+        assert_eq!(bursts(&[s3.clone(), s1.clone()]), vec![vec![s3.clone()], vec![s1.clone()]]);
+        // the same slot twice is one press; two attacks are two ticks
+        assert_eq!(bursts(&[s1.clone(), s1.clone(), Attack, Attack]), vec![vec![s1.clone(), Attack], vec![Attack]]);
+        // attack and use can share a tick; a key after a click can't
+        assert_eq!(bursts(&[Attack, Use, Key(0x20)]), vec![vec![Attack, Use], vec![Key(0x20)]]);
+    }
 
     #[test]
     fn priming_needs_two_presses_inside_the_window() {
