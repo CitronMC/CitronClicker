@@ -3,8 +3,9 @@
 
 use std::ptr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::mpsc;
+use std::sync::OnceLock;
 use std::thread;
 
 use windows_sys::Win32::Foundation::{
@@ -14,7 +15,8 @@ use windows_sys::Win32::Media::timeBeginPeriod;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    CreateMutexW, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess, SetThreadPriority,
+    THREAD_PRIORITY_TIME_CRITICAL,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,10 +28,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, CallNextHookEx, DispatchMessageW, EnumWindows, FindWindowW,
     GetClassNameW, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
-    PostThreadMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXSMICON, SW_RESTORE,
+    SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongW, SW_HIDE, SW_SHOW, SetWindowDisplayAffinity, SetWindowLongW,
@@ -42,8 +45,20 @@ static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SEND_LOCK: Mutex<()> = Mutex::new(());
 /// wheel units turned since the engine last looked (120 per notch on most mice, away = positive)
 static WHEEL_ACC: AtomicI32 = AtomicI32::new(0);
-/// while set, physical wheel events stop at the hook and never reach the game
+/// while set, wheel events stop at the hook and never reach the game
 static WHEEL_BLOCK: AtomicBool = AtomicBool::new(false);
+/// what citron puts in the extra info of the keys it presses, so the keyboard hook can tell its
+/// own presses from yours
+const CITRON_MARK: usize = 0xC17C_11C4;
+/// the same for the presses snaptap makes when it lets a held key go or presses it again
+const SNAP_MARK: usize = 0xC17C_5AB0;
+/// where the keyboard hook sends what it sees (keyboard sounds read it)
+static KEY_TX: OnceLock<mpsc::SyncSender<super::KeyEvent>> = OnceLock::new();
+/// snaptap's pairs: bit 0 forward and back, bit 1 left and right. 0 while it's off
+static SNAP_PAIRS: AtomicU8 = AtomicU8::new(0);
+/// snaptap's keys and what it did with them. only the hook thread and set_snaptap touch it, never
+/// for longer than a few instructions
+static SNAP: Mutex<super::snaptap::SnapState> = Mutex::new(super::snaptap::SnapState::new());
 
 pub fn begin_timer_period() {
     // 1ms timer res so sleep(1) is tight enough to only spin the last ~2ms of a cycle
@@ -68,20 +83,22 @@ pub fn small_icon_px() -> u32 {
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if info.flags & LLMHF_INJECTED == 0 {
+        if wparam as u32 == WM_MOUSEWHEEL {
+            // the wheel counts whoever turned it: citron never scrolls, and mouse software (smooth
+            // scrolling, remapped buttons) sends its wheel as injected input, which would otherwise
+            // slip past the clicker and the block and change the hotbar slot.
+            // the high word is a signed delta: +120 per notch away, -120 toward you
+            let delta = (info.mouseData >> 16) as u16 as i16 as i32;
+            WHEEL_ACC.fetch_add(delta, Ordering::Relaxed);
+            if WHEEL_BLOCK.load(Ordering::Relaxed) {
+                return 1;
+            }
+        } else if info.flags & LLMHF_INJECTED == 0 {
             match wparam as u32 {
                 WM_LBUTTONDOWN => PHYS_LMB.store(true, Ordering::Relaxed),
                 WM_LBUTTONUP => PHYS_LMB.store(false, Ordering::Relaxed),
                 WM_RBUTTONDOWN => PHYS_RMB.store(true, Ordering::Relaxed),
                 WM_RBUTTONUP => PHYS_RMB.store(false, Ordering::Relaxed),
-                WM_MOUSEWHEEL => {
-                    // the high word is a signed delta: +120 per notch away, -120 toward you
-                    let delta = (info.mouseData >> 16) as u16 as i16 as i32;
-                    WHEEL_ACC.fetch_add(delta, Ordering::Relaxed);
-                    if WHEEL_BLOCK.load(Ordering::Relaxed) {
-                        return 1;
-                    }
-                }
                 _ => {}
             }
         }
@@ -89,7 +106,94 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// swallow (or pass on) the physical wheel from here on
+/// low-level keyboard hook, on the same pump thread as the mouse one. tells keyboard sounds about
+/// every key, and runs snaptap, which can swallow a key and press or lift its opposite.
+unsafe extern "system" fn ll_key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        let k = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let from = match k.dwExtraInfo {
+            CITRON_MARK => super::KeyFrom::Citron,
+            SNAP_MARK => super::KeyFrom::SnapTap,
+            _ => super::KeyFrom::You,
+        };
+        if let Some(tx) = KEY_TX.get() {
+            let _ = tx.try_send(super::KeyEvent { vk: k.vkCode as u16, down, from });
+        }
+        // snaptap only rewrites what your own fingers do
+        if k.flags & LLKHF_INJECTED == 0 && SNAP_PAIRS.load(Ordering::Relaxed) != 0 {
+            let ext = k.flags & LLKHF_EXTENDED != 0;
+            if snap_key(k.vkCode as u16, down, k.scanCode as u16, ext) {
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// snaptap for one of your keys. true: swallow it, the game already has it the right way round.
+fn snap_key(vk: u16, down: bool, scan: u16, ext: bool) -> bool {
+    let pairs = SNAP_PAIRS.load(Ordering::Relaxed);
+    // set_snaptap holds it for a moment while switching; that one key goes through untouched
+    let Ok(mut st) = SNAP.try_lock() else { return false };
+    let act = st.key(pairs, vk, down, (scan, ext));
+    drop(st);
+    if let Some((sc, up)) = act.send {
+        snap_send(sc, up);
+    }
+    act.swallow
+}
+
+/// one key by scancode, marked as snaptap's. never waits on anything: it runs inside the hook
+fn snap_send((scan, ext): (u16, bool), up: bool) {
+    if scan == 0 {
+        return;
+    }
+    let mut flags = KEYEVENTF_SCANCODE;
+    if ext {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: SNAP_MARK } },
+    };
+    unsafe {
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// turn snaptap on for `pairs` (bit 0 forward and back, bit 1 left and right; 0 turns it off),
+/// with the game's movement keys in the order forward, back, left, right. a key it had lifted
+/// that you still hold goes back down, so turning it off never leaves you stopped.
+pub fn set_snaptap(pairs: u8, keys: [u16; 4]) {
+    let mut st = SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    let press_again = st.stop();
+    if pairs != 0 {
+        // whatever you're already holding counts as held, so the first opposite press works
+        let held = keys.map(|vk| {
+            let down = vk != 0 && unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+            down.then(|| (unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16, false))
+        });
+        st.start(keys, held);
+    }
+    SNAP_PAIRS.store(pairs, Ordering::Relaxed);
+    drop(st);
+    for sc in press_again {
+        snap_send(sc, false);
+    }
+}
+
+/// every key the hook sees from now on. the first call gets them; later calls get None.
+pub fn key_events() -> Option<mpsc::Receiver<super::KeyEvent>> {
+    let (tx, rx) = mpsc::sync_channel(512);
+    KEY_TX.set(tx).ok()?;
+    Some(rx)
+}
+
+/// swallow (or pass on) the wheel from here on
 pub fn set_wheel_block(block: bool) {
     WHEEL_BLOCK.store(block, Ordering::Relaxed);
 }
@@ -110,9 +214,17 @@ pub fn start_input_hook() -> u32 {
     let (tx, rx) = mpsc::channel::<u32>();
     thread::spawn(move || unsafe {
         let hmod = GetModuleHandleW(ptr::null());
+        // the hooks hold up every mouse and key event on the desktop until they return, and
+        // windows drops a hook that's late too often. a busy game and the click threads must never
+        // starve this thread, so it runs ahead of them; it only ever works for microseconds.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hmod, 0);
+        let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_key_proc), hmod, 0);
         let tid = GetCurrentThreadId();
         if hook.is_null() {
+            if !kb_hook.is_null() {
+                UnhookWindowsHookEx(kb_hook);
+            }
             let _ = tx.send(0);
             return;
         }
@@ -124,7 +236,11 @@ pub fn start_input_hook() -> u32 {
             DispatchMessageW(&msg);
         }
         // must unhook on the same thread that installed it
+        SNAP_PAIRS.store(0, Ordering::Relaxed);
         UnhookWindowsHookEx(hook);
+        if !kb_hook.is_null() {
+            UnhookWindowsHookEx(kb_hook);
+        }
         HOOK_INSTALLED.store(false, Ordering::Relaxed);
     });
     rx.recv().unwrap_or(0)
@@ -269,7 +385,7 @@ fn input_for(vk: i32, up: bool) -> Option<INPUT> {
             INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT { wVk: 0, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                    ki: KEYBDINPUT { wVk: 0, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: CITRON_MARK },
                 },
             }
         }

@@ -666,6 +666,54 @@ pub fn chip(ui: &mut Ui, s: &str, selected: bool, accent: Color32) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// a compact picker: the choice and a chevron, opening a list under it. true when the choice
+/// changed.
+pub fn dropdown(ui: &mut Ui, id: &str, options: &[&str], sel: &mut usize, width: f32, accent: Color32) -> bool {
+    let font = medium(12.5);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let pid = Id::new(id).with("popup");
+    let open = egui::Popup::is_id_open(ui.ctx(), pid);
+    let hov = anim(ui, resp.id.with("h"), resp.hovered() || open);
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(8), lerp(WELL, PANEL, hov));
+    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, alpha(TEXT, 0.06 + 0.06 * hov)), StrokeKind::Inside);
+    let shown = options.get(*sel).copied().unwrap_or("");
+    text(ui, Pos2::new(rect.left() + 11.0, rect.center().y), Align2::LEFT_CENTER, shown, font.clone(), TEXT);
+    // a chevron, drawn so it needs no icon font
+    let c = Pos2::new(rect.right() - 14.0, rect.center().y + if open { -1.0 } else { 1.0 });
+    let (dx, dy) = (3.8, if open { -2.4 } else { 2.4 });
+    let ink = Stroke::new(1.5_f32, lerp(SUB, TEXT, hov));
+    p.line_segment([c + Vec2::new(-dx, -dy), c], ink);
+    p.line_segment([c, c + Vec2::new(dx, -dy)], ink);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut changed = false;
+    let frame = egui::Frame::default()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, alpha(TEXT, 0.08)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(5));
+    egui::Popup::menu(&resp).id(pid).width(width).gap(4.0).frame(frame).show(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (i, o) in options.iter().enumerate() {
+            let (r, item) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+            let h = item.hovered();
+            if h {
+                ui.painter().rect_filled(r, CornerRadius::same(6), RAISED);
+            }
+            let col = if i == *sel { accent } else if h { TEXT } else { LABEL };
+            text(ui, Pos2::new(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, o, font.clone(), col);
+            if item.clicked() {
+                if *sel != i {
+                    *sel = i;
+                    changed = true;
+                }
+                ui.close();
+            }
+        }
+    });
+    changed
+}
+
 /// title-bar icon button
 pub fn icon_btn(ui: &mut Ui, glyph: char, label: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
@@ -819,7 +867,9 @@ pub fn wordmark(ui: &mut Ui, accent: Color32) {
     let d = 1.17 * xh;
     let fruit_h = d / Art::Fruit.aspect();
     let tag_w = text_width(ui, "v3", mono(10.5)) + 10.0;
-    let (gap_l, gap_r) = (1.5, 2.5);
+    // the "n" brings its own side bearing (about 2 points at this size) and the round slice reads
+    // further from a straight stem than the r's arm does, so the right gap is mostly the n's own
+    let (gap_l, gap_r) = (2.0, 0.3);
     let total = citr.size().x + gap_l + d + gap_r + n.size().x + 8.0 + tag_w;
     let (r, _) = ui.allocate_exact_size(Vec2::new(total, 30.0), Sense::hover());
     // the text is centred on the row like everywhere else; everything else hangs off its baseline

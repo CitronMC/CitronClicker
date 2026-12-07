@@ -273,6 +273,7 @@ enum RebindTarget {
     BlockHit,
     /// the scroll wheel clicker's toggle
     Wheel,
+    SnapTap,
     /// a macro's trigger key, by index into `macros`
     Macro(usize),
     /// the key minecraft uses for hotbar slot n (0-based)
@@ -285,6 +286,7 @@ enum RebindTarget {
 #[derive(Clone, Copy, PartialEq)]
 enum MacroSel {
     BlockHit,
+    SnapTap,
     Preset(usize),
 }
 
@@ -385,7 +387,6 @@ struct Wheel {
     direction: engine::WheelDir,
     only_ingame: bool,
     avoid_gui: bool,
-    block_wheel: bool,
     disabler: bool,
     hotkey: String,
 }
@@ -401,10 +402,29 @@ impl Default for Wheel {
             direction: engine::WheelDir::Both,
             only_ingame: true,
             avoid_gui: true,
-            block_wheel: true,
             disabler: false,
             hotkey: "None".into(),
         }
+    }
+}
+
+fn key_sounds_snap(k: &KeySounds) -> engine::KeySoundsSnap {
+    engine::KeySoundsSnap {
+        enabled: k.enabled,
+        board: k.board.min(audio::BOARDS.len() - 1),
+        volume: (k.volume / 100.0).clamp(0.0, 2.0),
+        release: k.release,
+        menus: k.menus,
+        macro_keys: k.macro_keys,
+    }
+}
+
+fn snaptap_snap(t: &SnapTap) -> engine::SnapTapSnap {
+    engine::SnapTapSnap {
+        enabled: t.enabled,
+        keys: t.keys,
+        avoid_gui: t.avoid_gui,
+        hotkey_vk: engine::vk_from_name(&t.hotkey),
     }
 }
 
@@ -418,9 +438,45 @@ fn wheel_snap(w: &Wheel) -> engine::WheelSnap {
         direction: w.direction,
         only_ingame: w.only_ingame,
         avoid_gui: w.avoid_gui,
-        block_wheel: w.block_wheel,
         disabler: w.disabler,
         hotkey_vk: engine::vk_from_name(&w.hotkey),
+    }
+}
+
+/// keyboard sounds: a mechanical keyboard on every key pressed in minecraft (citron java's and
+/// citron bedrock's module, with their recordings)
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct KeySounds {
+    enabled: bool,
+    /// index into audio::BOARDS
+    board: usize,
+    /// percent, up to 200
+    volume: f32,
+    release: bool,
+    menus: bool,
+    macro_keys: bool,
+}
+
+impl Default for KeySounds {
+    fn default() -> Self {
+        Self { enabled: false, board: 1, volume: 100.0, release: true, menus: true, macro_keys: true }
+    }
+}
+
+/// snaptap: of two opposite movement keys held at once, the newest wins
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SnapTap {
+    enabled: bool,
+    keys: engine::SnapKeys,
+    avoid_gui: bool,
+    hotkey: String,
+}
+
+impl Default for SnapTap {
+    fn default() -> Self {
+        Self { enabled: false, keys: engine::SnapKeys::Both, avoid_gui: true, hotkey: "None".into() }
     }
 }
 
@@ -483,6 +539,10 @@ struct Config {
     /// the window size from last time, in points; grown with the grip
     #[serde(default)]
     win_size: Option<[f32; 2]>,
+    #[serde(default)]
+    key_sounds: KeySounds,
+    #[serde(default)]
+    snaptap: SnapTap,
 }
 
 struct CitronApp {
@@ -537,6 +597,8 @@ struct CitronApp {
     macro_script_err: Option<String>,
     background: Background,
     win_size: Option<[f32; 2]>,
+    key_sounds: KeySounds,
+    snaptap: SnapTap,
     /// the saved window size has been applied (first frame only)
     size_applied: bool,
     /// a newer version is staged over this exe; restarting picks it up
@@ -628,6 +690,8 @@ impl CitronApp {
                     pitch_var: true,
                     separate: false,
                 },
+                key_sounds: key_sounds_snap(&KeySounds::default()),
+                snaptap: snaptap_snap(&SnapTap::default()),
             },
             audio.clone(),
         );
@@ -681,6 +745,8 @@ impl CitronApp {
             macro_script_err: None,
             background: Background::default(),
             win_size: None,
+            key_sounds: KeySounds::default(),
+            snaptap: SnapTap::default(),
             size_applied: false,
             update_ready: None,
             bg_tex: None,
@@ -713,6 +779,9 @@ impl CitronApp {
         }
         if let Some(k) = arg("--macro").and_then(|id| app.macros.iter().position(|m| m.id == id)) {
             app.macro_sel = MacroSel::Preset(k);
+        }
+        if arg("--macro").as_deref() == Some("snaptap") {
+            app.macro_sel = MacroSel::SnapTap;
         }
         if args.iter().any(|a| a == "--new-macro") {
             let m = macros::new_custom(&app.macros);
@@ -754,6 +823,14 @@ impl CitronApp {
                         app.blockhit.hotkey = key.into();
                         app.blockhit.enabled = true;
                     }
+                    "snaptap" => {
+                        app.snaptap.hotkey = key.into();
+                        app.snaptap.enabled = true;
+                    }
+                    "wheel" => {
+                        app.wheel.hotkey = key.into();
+                        app.wheel.enabled = true;
+                    }
                     "left" | "right" => {
                         let ck = if id == "left" { &mut app.left } else { &mut app.right };
                         ck.hotkey = key.into();
@@ -769,6 +846,13 @@ impl CitronApp {
             }
             if args.iter().any(|a| a == "--afk-left") {
                 app.left.afk = true;
+            }
+            if args.iter().any(|a| a == "--keysounds") {
+                app.key_sounds.enabled = true;
+            }
+            // the scroll clicker in any window, so the wheel block can be tried on a test window
+            if args.iter().any(|a| a == "--wheel-anywhere") {
+                app.wheel.only_ingame = false;
             }
         }
         if let Some(p) = arg("--bg") {
@@ -820,6 +904,8 @@ impl CitronApp {
             hotbar: self.hotbar.clone(),
             background: self.background.clone(),
             win_size: self.win_size,
+            key_sounds: self.key_sounds.clone(),
+            snaptap: self.snaptap.clone(),
         }
     }
 
@@ -840,6 +926,7 @@ impl CitronApp {
             ("right hotkey", &mut self.right.hotkey),
             ("blockhit hotkey", &mut self.blockhit.hotkey),
             ("scroll clicker hotkey", &mut self.wheel.hotkey),
+            ("snaptap hotkey", &mut self.snaptap.hotkey),
         ] {
             if is_primary_click(key) {
                 *key = "None".into();
@@ -885,6 +972,8 @@ impl CitronApp {
         self.hotbar = c.hotbar;
         self.background = c.background;
         self.win_size = c.win_size;
+        self.key_sounds = c.key_sounds;
+        self.snaptap = c.snaptap;
         self.bg_input = self
             .background
             .path
@@ -969,6 +1058,8 @@ impl CitronApp {
                 pitch_var: self.pitch_var,
                 separate: self.separate,
             },
+            key_sounds: key_sounds_snap(&self.key_sounds),
+            snaptap: snaptap_snap(&self.snaptap),
         }
     }
 
@@ -979,6 +1070,7 @@ impl CitronApp {
                 ToggleReq::Right => self.right.enabled = !self.right.enabled,
                 ToggleReq::BlockHit => self.blockhit.enabled = !self.blockhit.enabled,
                 ToggleReq::Wheel => self.wheel.enabled = !self.wheel.enabled,
+                ToggleReq::SnapTap => self.snaptap.enabled = !self.snaptap.enabled,
             }
         }
         let ec = self.to_engine_config();
@@ -1213,6 +1305,7 @@ impl CitronApp {
                     RebindTarget::Taskbar => self.taskbar_key = name,
                     RebindTarget::BlockHit => self.blockhit.hotkey = name,
                     RebindTarget::Wheel => self.wheel.hotkey = name,
+                    RebindTarget::SnapTap => self.snaptap.hotkey = name,
                     RebindTarget::Macro(i) => {
                         if let Some(m) = self.macros.get_mut(i) {
                             m.key = name;
@@ -1264,6 +1357,7 @@ fn binds_action(target: RebindTarget) -> bool {
         | RebindTarget::Taskbar
         | RebindTarget::BlockHit
         | RebindTarget::Wheel
+        | RebindTarget::SnapTap
         | RebindTarget::Macro(_)
         | RebindTarget::Hotbar(_)
         | RebindTarget::MacroStep(..) => true,

@@ -1,0 +1,29 @@
+Keyboard Sounds: recordings
+
+Every keystroke here is cut from a recording on Freesound released under CC0 1.0 (public domain dedication,
+https://creativecommons.org/publicdomain/zero/1.0/). CC0 asks for no credit; it is given anyway, with thanks.
+
+  creamy/   "Keyboard Typing 10 (WhiteFox mechanical)" by grcekh        https://freesound.org/s/546167/
+  thocky/   "Keyboard" by beussa                                         https://freesound.org/s/659971/
+  clacky/   "Typing on a keyboard" by samsterbirdies                     https://freesound.org/s/489424/
+  tactile/  "Keyboard_Tactile_9" by stavsounds                           https://freesound.org/s/766640/
+
+What was done to them:
+  - Folded to mono (both channels of every recording are identical) and resampled to 44.1 kHz where needed.
+  - A 35 Hz high-pass, then each keystroke cut out on its own: from just before it starts to where it has died away,
+    or to just before the next key is heard, with a 1 ms fade in and a 15 ms fade out.
+  - Presses and releases told apart by weight (a release is a lighter stroke soon after a heavier one), and the
+    stabilised keys and spacebar takes chosen as the lowest, roundest strokes with room to ring.
+  - Each board levelled so an ordinary key going down is equally loud on all four, with a soft knee rounding off the
+    odd sharp peak (under 0.02% of samples).
+  - tactile/: the recording is a single keystroke. Its release is brought down to 0.8 of its press (in the recording
+    it is the louder hit), and its stabilised-key and spacebar takes are the same stroke played at 0.88 and 0.76 speed.
+
+Made from the recordings above, levelled the same way:
+  clicky/   clacky/'s strokes, each with a click jacket's snap before it: the first 2.5 ms of a clacky/ press, only
+            its highs (above 2.8 kHz) with a short ring at about 4.5 kHz. The snap lands 7 ms before the bottom-out, or
+            2.5 ms before a release, which plays at 0.55.
+  marbly/   clacky/'s strokes played at 1.04 speed, high-passed at 400 Hz and dying away faster (30 ms).
+  silent/   creamy/'s strokes played at 0.94 speed, low-passed at 1.3 kHz, the first few ms softened and the ring cut
+            short (22 ms), releases at 0.55, the long keys no louder than 1.1 times an ordinary key, and the whole board
+            at half the others' loudness.

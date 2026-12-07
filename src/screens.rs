@@ -551,7 +551,8 @@ impl CitronApp {
             wrapped(
                 ui,
                 "Every notch of the wheel owes a click. Spin it and the clicks come out at up to the max \
-                 speed; turn the other way or stop for a moment and whatever is still owed is dropped.",
+                 speed; turn the other way or stop for a moment and whatever is still owed is dropped. \
+                 While it runs the game never sees the wheel, so your hotbar slot stays put.",
                 12.0,
                 SUB,
             );
@@ -615,10 +616,10 @@ impl CitronApp {
                     .on_hover_text("Only clicks while Minecraft is the active window");
                 ui::checkbox(&mut c[1], &mut w.avoid_gui, "Pause in menus", "", accent)
                     .on_hover_text("The wheel is the game's again while an inventory, chest or menu is open");
-                ui::checkbox(&mut c[0], &mut w.block_wheel, "Block the wheel", "", accent)
-                    .on_hover_text("While this clicker is on, scrolling never reaches the game, so the wheel can't change your hotbar slot");
-                ui::checkbox(&mut c[1], &mut w.disabler, "Keep it blocked when off", "", accent)
-                    .on_hover_text("Swallow the wheel in game even while the scroll clicker is off: a wheel disabler");
+                ui::checkbox(&mut c[0], &mut w.disabler, "Block the wheel when off", "", accent).on_hover_text(
+                    "While the scroll clicker runs, the wheel never reaches the game, so it can't change your hotbar slot. \
+                     This keeps it away from the game even while the clicker is off: a wheel disabler",
+                );
             });
         });
     }
@@ -640,6 +641,12 @@ impl CitronApp {
                             let sel = self.macro_sel == MacroSel::BlockHit;
                             if ui::list_row(ui, "Blockhit", self.blockhit.enabled, sel, bound(&self.blockhit.hotkey), accent).clicked() {
                                 self.macro_sel = MacroSel::BlockHit;
+                            }
+                        }
+                        if group == Group::Movement {
+                            let sel = self.macro_sel == MacroSel::SnapTap;
+                            if ui::list_row(ui, "SnapTap", self.snaptap.enabled, sel, bound(&self.snaptap.hotkey), accent).clicked() {
+                                self.macro_sel = MacroSel::SnapTap;
                             }
                         }
                         for i in 0..self.macros.len() {
@@ -673,6 +680,7 @@ impl CitronApp {
                                 ui.set_width(ui.available_width() - 6.0);
                                 match self.macro_sel {
                                     MacroSel::BlockHit => self.blockhit_detail(ui),
+                                    MacroSel::SnapTap => self.snaptap_detail(ui),
                                     MacroSel::Preset(i)
                                         if self.macros.get(i).is_some_and(|m| m.group == Group::Custom) =>
                                     {
@@ -724,6 +732,48 @@ impl CitronApp {
         ui::checkbox(ui, &mut b.only_ingame, "Only in Minecraft", "", accent);
         if arm {
             self.arm(&ctx, RebindTarget::BlockHit);
+        }
+    }
+
+    fn snaptap_detail(&mut self, ui: &mut Ui) {
+        let accent = self.accent;
+        let ctx = ui.ctx().clone();
+        let listening = self.rebind == Some(RebindTarget::SnapTap);
+        let t = &mut self.snaptap;
+        let arm = detail_header(
+            ui,
+            "SnapTap",
+            "Hold two opposite movement keys and the one you pressed last wins. Let go of it and the other one takes over again.",
+            &t.hotkey,
+            listening,
+            &mut t.enabled,
+            accent,
+        );
+        ui.add_space(14.0);
+        egui::Frame::default()
+            .fill(PANEL)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(14, 2))
+            .show(ui, |ui| {
+                let keys = [engine::SnapKeys::Both, engine::SnapKeys::ForwardBack, engine::SnapKeys::LeftRight];
+                ui.horizontal(|ui| {
+                    ui.set_height(48.0);
+                    ui::row_label(ui, "Keys", 104.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut sel = keys.iter().position(|k| *k == t.keys).unwrap_or(0);
+                        if ui::segmented(ui, "snap_keys", &["Both pairs", "Forward & back", "Left & right"], &mut sel) {
+                            t.keys = keys[sel];
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+        ui::checkbox(ui, &mut t.avoid_gui, "Pause in menus", "", accent)
+            .on_hover_text("Chat, inventories and menus get your keys exactly as you press them");
+        ui.add_space(4.0);
+        sub(ui, "Only in Minecraft. It uses the movement keys from the running game's controls, or W A S D.");
+        if arm {
+            self.arm(&ctx, RebindTarget::SnapTap);
         }
     }
 
@@ -1297,7 +1347,7 @@ impl CitronApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui::button(ui, "Play", false, TEXT).clicked() {
                         if let Some(a) = &self.audio {
-                            a.preview();
+                            a.preview(self.volume / 100.0, self.pitch_var, self.separate);
                         }
                     }
                 });
@@ -1308,10 +1358,46 @@ impl CitronApp {
                 }
             }
             ui.add_space(2.0);
-            ui::checkbox(ui, &mut self.pitch_var, "Pitch variance", "", accent)
-                .on_hover_text("Each click sounds slightly different");
-            ui::checkbox(ui, &mut self.separate, "Separate press and release", "", accent)
-                .on_hover_text("A sound when the button goes down and another when it comes up");
+            ui.columns(2, |c| {
+                ui::checkbox(&mut c[0], &mut self.pitch_var, "Pitch variance", "", accent)
+                    .on_hover_text("Each click a little higher or lower than the last, like a real mouse");
+                ui::checkbox(&mut c[1], &mut self.separate, "Press and release", "", accent)
+                    .on_hover_text("A second, lighter sound when the button comes back up");
+            });
+            ui.add_space(6.0);
+            ui::hairline(ui);
+            ui.add_space(6.0);
+            self.keyboard_sounds(ui);
+        });
+    }
+
+    /// citron java's keyboard sounds: a mechanical keyboard on every key pressed in the game
+    fn keyboard_sounds(&mut self, ui: &mut Ui) {
+        let accent = self.accent;
+        let k = &mut self.key_sounds;
+        let board_w = 104.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let w = ui.available_width() - board_w - 8.0;
+            ui.allocate_ui(Vec2::new(w, 36.0), |ui| {
+                ui::checkbox(ui, &mut k.enabled, "Keyboard sounds", "", accent).on_hover_text(
+                    "A good mechanical keyboard on every key you press in Minecraft. Only you hear it; your keys stay as they are",
+                );
+            });
+            let mut board = k.board.min(audio::BOARDS.len() - 1);
+            if ui::dropdown(ui, "key_board", &audio::BOARDS, &mut board, board_w, accent) {
+                k.board = board;
+                if let Some(a) = &self.audio {
+                    a.preview_board(board, k.volume / 100.0, k.release);
+                }
+            }
+        });
+        ui::slider_row(ui, "Volume", 56.0, &mut k.volume, 0.0..=200.0, 0, "%", accent);
+        ui.columns(2, |c| {
+            ui::checkbox(&mut c[0], &mut k.release, "Release sound", "", accent)
+                .on_hover_text("A key coming back up makes its own, lighter sound");
+            ui::checkbox(&mut c[1], &mut k.menus, "In menus", "", accent)
+                .on_hover_text("Keys pressed with chat, an inventory or a menu open sound too");
         });
     }
 

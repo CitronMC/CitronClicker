@@ -57,3 +57,7 @@ pub fn foreground_is_self() -> bool {
 pub fn set_screen_capture_excluded(_excluded: bool) {}
 pub fn set_taskbar_hidden(_hidden: bool) {}
 pub fn set_capture(_left: bool, _right: bool) {}
+pub fn set_snaptap(_pairs: u8, _keys: [u16; 4]) {}
+pub fn key_events() -> Option<std::sync::mpsc::Receiver<super::KeyEvent>> {
+    None
+}

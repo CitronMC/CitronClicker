@@ -70,6 +70,41 @@ pub struct AudioConfig {
     pub separate: bool,
 }
 
+/// keyboard sounds: a mechanical keyboard on every key you press in minecraft
+#[derive(Clone, Copy, PartialEq)]
+pub struct KeySoundsSnap {
+    pub enabled: bool,
+    /// index into audio::BOARDS
+    pub board: usize,
+    /// 0.0..=2.0
+    pub volume: f32,
+    /// a key coming back up makes its own, lighter sound
+    pub release: bool,
+    /// keys pressed with a menu or chat open sound too
+    pub menus: bool,
+    /// the keys citron's macros press sound too
+    pub macro_keys: bool,
+}
+
+/// which opposite movement keys snaptap looks after
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SnapKeys {
+    #[default]
+    Both,
+    ForwardBack,
+    LeftRight,
+}
+
+/// snaptap: of two opposite movement keys held at once, the one pressed last wins
+#[derive(Clone, Copy, PartialEq)]
+pub struct SnapTapSnap {
+    pub enabled: bool,
+    pub keys: SnapKeys,
+    /// let the keys be while a menu or chat is open
+    pub avoid_gui: bool,
+    pub hotkey_vk: i32,
+}
+
 /// blockhit: after a left attack, tap right click so the sword blocks for a moment. delays are ms.
 #[derive(Clone, PartialEq)]
 pub struct BlockHitSnap {
@@ -138,8 +173,6 @@ pub struct WheelSnap {
     pub direction: WheelDir,
     pub only_ingame: bool,
     pub avoid_gui: bool,
-    /// swallow the wheel while clicking, so the game never sees it change the hotbar slot
-    pub block_wheel: bool,
     /// keep swallowing the wheel in game even while the clicker is off
     pub disabler: bool,
     pub hotkey_vk: i32,
@@ -155,6 +188,8 @@ pub struct EngineConfig {
     pub wheel: WheelSnap,
     pub macros: Vec<MacroSnap>,
     pub audio: AudioConfig,
+    pub key_sounds: KeySoundsSnap,
+    pub snaptap: SnapTapSnap,
 }
 
 pub enum ToggleReq {
@@ -162,6 +197,7 @@ pub enum ToggleReq {
     Right,
     BlockHit,
     Wheel,
+    SnapTap,
 }
 
 pub struct EngineHandle {
@@ -233,6 +269,12 @@ impl EngineHandle {
             let c = config.clone();
             let a = audio.clone();
             joins.push(thread::spawn(move || wheel_loop(s, c, a)));
+        }
+        {
+            let s = signals.clone();
+            let c = config.clone();
+            let a = audio.clone();
+            joins.push(thread::spawn(move || keys_loop(s, c, a)));
         }
 
         EngineHandle {
@@ -384,6 +426,7 @@ fn clicker_loop(
     let mut was_clicking = false;
     let mut phys_was = true; // need a release before the first standalone edge counts
     let mut dbl_down = false; // an injected double-click press is currently held
+    let mut ours_down = false; // a click of ours is down: its release gets the release sound
 
     while sig.running.load(Ordering::Relaxed) {
         let (snap, audio_cfg) = {
@@ -435,14 +478,16 @@ fn clicker_loop(
             let (comp_up, comp_down) = sched.next(up_ms, down_ms);
 
             os::click_up(is_left);
-            if audio_cfg.separate {
-                play_click(&audio, audio_cfg);
+            if audio_cfg.separate && ours_down {
+                play_release(&audio, audio_cfg);
             }
+            ours_down = false;
             precise_delay(comp_up, &sig, &snap, !snap.afk);
             if (!snap.afk && !trigger_held(&snap)) || sig.macro_active.load(Ordering::Relaxed) {
                 continue; // released mid-cycle (or a macro took over); next loop's else emits the trailing up
             }
             os::click_down(is_left);
+            ours_down = true;
             if is_left {
                 sig.left_click_seq.fetch_add(1, Ordering::Relaxed);
             }
@@ -457,6 +502,9 @@ fn clicker_loop(
                 let dg = rng.range(12, 20) as f64;
                 precise_delay(dh, &sig, &snap, !snap.afk);
                 os::click_up(is_left);
+                if audio_cfg.separate {
+                    play_release(&audio, audio_cfg);
+                }
                 precise_delay(dg, &sig, &snap, !snap.afk);
                 if (snap.afk || trigger_held(&snap)) && !sig.macro_active.load(Ordering::Relaxed) {
                     os::click_down(is_left);
@@ -468,6 +516,10 @@ fn clicker_loop(
         } else {
             if was_clicking {
                 os::click_up(is_left);
+                if audio_cfg.separate && ours_down {
+                    play_release(&audio, audio_cfg);
+                }
+                ours_down = false;
                 was_clicking = false;
                 clicking_flag.store(false, Ordering::Relaxed);
             }
@@ -849,13 +901,18 @@ fn wheel_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Opt
             && !sig.capturing.load(Ordering::Relaxed)
             && sig.mc_focused.load(Ordering::Relaxed)
             && !os::cursor_visible();
-        os::set_wheel_block((active && w.block_wheel) || disable);
+        // the wheel is the clicker's while it runs: if the game saw it too, every notch would also
+        // change the hotbar slot
+        os::set_wheel_block(active || disable);
 
         let delta = os::take_wheel();
         let now = Instant::now();
         if let Some(left) = down {
             if now >= release_at {
                 os::click_up(left);
+                if audio_cfg.separate {
+                    play_release(&audio, audio_cfg);
+                }
                 down = None;
             }
         }
@@ -920,6 +977,156 @@ fn wheel_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Opt
     os::set_wheel_block(false);
 }
 
+/// the game's movement keys as vks, forward, back, left, right: the running java minecraft's own
+/// binds when its options.txt says, else wasd
+fn movement_vks() -> [u16; 4] {
+    let mut keys = [0x57, 0x53, 0x41, 0x44];
+    let binds = os::running_java().and_then(|j| crate::macros::movement_from_options(&j.game_dir.join("options.txt")));
+    for (i, k) in binds.into_iter().flatten().enumerate() {
+        let vk = k.as_deref().map(vk_from_name).unwrap_or(0);
+        // keyboard keys only: snaptap can't stand between two mouse buttons
+        if vk > 0x06 && vk < 0x100 {
+            keys[i] = vk as u16;
+        }
+    }
+    keys
+}
+
+/// which recording a key gets: the spacebar its own, the long keys theirs (as citron java has it)
+fn key_size(vk: u16) -> usize {
+    match vk {
+        0x20 => crate::audio::SPACE,
+        0x0D | 0x08 | 0x10 | 0xA0 | 0xA1 | 0x6B | 0x60 => crate::audio::WIDE,
+        _ => crate::audio::KEY,
+    }
+}
+
+/// where a key sits in the board's spread of pitches, -1..1, the same every time (citron java's
+/// keyOffset), so each key sounds a little different from the next like on a real keyboard
+fn key_offset(vk: u16) -> f32 {
+    let mut h = (vk as u32).wrapping_mul(0x9E37_79B9);
+    h ^= h >> 15;
+    (h & 0xFFFF) as f32 / 32767.5 - 1.0
+}
+
+/// what keyboard sounds remembers about each key
+struct KeyState {
+    /// its press sounded, so its release may
+    down: [bool; 256],
+    down_at: [Option<Instant>; 256],
+    /// when a macro last tapped it
+    tapped: [Option<Instant>; 256],
+}
+
+/// keyboard sounds and snaptap: both read the keyboard hook. snaptap is switched on in the hook
+/// only while the game has the keys (and not in a menu, if asked), so it never changes typing
+/// anywhere else.
+fn keys_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Option<crate::audio::AudioHandle>) {
+    let rx = os::key_events();
+    let mut ks = KeyState { down: [false; 256], down_at: [None; 256], tapped: [None; 256] };
+    let mut snap_live: (u8, [u16; 4]) = (0, [0; 4]);
+    let mut move_keys = [0x57u16, 0x53, 0x41, 0x44];
+    let mut keys_read: Option<Instant> = None;
+    while sig.running.load(Ordering::Relaxed) {
+        let (sounds, st) = {
+            let c = lock_cfg(&cfg);
+            (c.key_sounds, c.snaptap)
+        };
+        let mc = sig.mc_focused.load(Ordering::Relaxed);
+        let menu = os::cursor_visible();
+
+        // snaptap: the binds are read again every few seconds, so a change in the game's controls
+        // reaches it without a restart
+        if st.enabled && mc && keys_read.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
+            move_keys = movement_vks();
+            keys_read = Some(Instant::now());
+        }
+        let live = st.enabled
+            && mc
+            && !(st.avoid_gui && menu)
+            && !sig.panic.load(Ordering::Relaxed)
+            && !sig.capturing.load(Ordering::Relaxed);
+        let pairs = match st.keys {
+            SnapKeys::Both => 0b11,
+            SnapKeys::ForwardBack => 0b01,
+            SnapKeys::LeftRight => 0b10,
+        };
+        let want = if live { (pairs, move_keys) } else { (0, move_keys) };
+        if want.0 != snap_live.0 || (want.0 != 0 && want.1 != snap_live.1) {
+            os::set_snaptap(want.0, want.1);
+            snap_live = want;
+        }
+
+        let Some(rx) = rx.as_ref() else {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let first = match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(ev) => ev,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        for ev in std::iter::once(first).chain(rx.try_iter()) {
+            key_sound(ev, &sounds, mc, menu, &mut ks, &audio);
+        }
+    }
+    os::set_snaptap(0, [0; 4]);
+}
+
+/// one key's sound, as citron java plays them: a held key repeating makes no sound, a release
+/// sounds only if its press did, and a key a macro taps comes back up after about as long as a
+/// finger keeps it down, however fast its release really followed
+fn key_sound(ev: os::KeyEvent, s: &KeySoundsSnap, mc: bool, menu: bool, ks: &mut KeyState, audio: &Option<crate::audio::AudioHandle>) {
+    let vk = ev.vk as usize;
+    if vk == 0 || vk >= 256 || ev.from == os::KeyFrom::SnapTap {
+        return;
+    }
+    let now = Instant::now();
+    if ev.down {
+        if ks.down[vk] {
+            return;
+        }
+        let ours = ev.from == os::KeyFrom::Citron;
+        if !s.enabled || !mc || (ours && !s.macro_keys) || (!ours && menu && !s.menus) {
+            return;
+        }
+        if ours {
+            // a burst of taps of one key sounds once
+            if ks.tapped[vk].is_some_and(|t| now.duration_since(t) < Duration::from_millis(30)) {
+                return;
+            }
+            ks.tapped[vk] = Some(now);
+        }
+        ks.down[vk] = true;
+        ks.down_at[vk] = Some(now);
+        play_key(audio, s, ev.vk, false, Duration::ZERO);
+    } else {
+        if !ks.down[vk] {
+            return;
+        }
+        ks.down[vk] = false;
+        if !s.enabled || !s.release {
+            return;
+        }
+        let held = ks.down_at[vk].map(|t| now.duration_since(t)).unwrap_or(Duration::MAX);
+        let delay = if held < Duration::from_millis(40) {
+            Duration::from_millis(45 + (crate::audio::rand_unit() * 45.0) as u64).saturating_sub(held)
+        } else {
+            Duration::ZERO
+        };
+        play_key(audio, s, ev.vk, true, delay);
+    }
+}
+
+fn play_key(audio: &Option<crate::audio::AudioHandle>, s: &KeySoundsSnap, vk: u16, release: bool, delay: Duration) {
+    let Some(a) = audio else { return };
+    // each key its own pitch within 4%, and every press a touch more
+    let jitter = (crate::audio::rand_unit() - 0.5) * 0.6;
+    let speed = 1.0 + 0.04 * (key_offset(vk) + jitter);
+    let key = crate::audio::KeyParams { board: s.board, size: key_size(vk), release, volume: s.volume, speed };
+    a.play_key(key, delay);
+}
+
 /// uniform pick between two ms bounds, in either order
 fn pick(a: f32, b: f32, rng: &mut Rng) -> f64 {
     let (lo, hi) = (a.min(b) as f64, a.max(b) as f64);
@@ -928,21 +1135,20 @@ fn pick(a: f32, b: f32, rng: &mut Rng) -> f64 {
 
 fn play_click(audio: &Option<crate::audio::AudioHandle>, cfg: AudioConfig) {
     if let (Some(a), true) = (audio, cfg.enabled) {
-        let speed = if cfg.pitch_var { pitch_jitter() } else { 1.0 };
-        a.play(crate::audio::PlayParams {
-            volume: cfg.volume,
-            speed,
-        });
+        a.play(click_params(cfg));
     }
 }
 
-fn pitch_jitter() -> f32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    1.0 + ((n % 1000) as f32 / 1000.0 - 0.5) * 0.12
+/// the button coming back up, with "separate press and release"
+fn play_release(audio: &Option<crate::audio::AudioHandle>, cfg: AudioConfig) {
+    if let (Some(a), true) = (audio, cfg.enabled) {
+        a.play_release(click_params(cfg));
+    }
+}
+
+fn click_params(cfg: AudioConfig) -> crate::audio::PlayParams {
+    let speed = if cfg.pitch_var { crate::audio::pitch_jitter() } else { 1.0 };
+    crate::audio::PlayParams { volume: cfg.volume, speed }
 }
 
 /// the two left presses of a priming gesture have to land this close together
@@ -985,6 +1191,7 @@ fn key_poll_loop(
     let mut taskbar_was = true;
     let mut blockhit_was = true;
     let mut wheel_was = true;
+    let mut snap_was = true;
     let mut prime_lmb_was = true; // physical left, for press edges
     let mut prime = PrimeGesture { first: None };
     let mut last_focus = Instant::now()
@@ -1001,6 +1208,7 @@ fn key_poll_loop(
             taskbar_was = true;
             blockhit_was = true;
             wheel_was = true;
+            snap_was = true;
             prime_lmb_was = true;
             prime.reset();
             sig.suspend_left.store(false, Ordering::Relaxed);
@@ -1050,6 +1258,11 @@ fn key_poll_loop(
         edge(snap.wheel.hotkey_vk, &mut wheel_was, || {
             lock_cfg(&cfg).wheel.enabled ^= true;
             let _ = tx.send(ToggleReq::Wheel);
+            ctx.request_repaint();
+        });
+        edge(snap.snaptap.hotkey_vk, &mut snap_was, || {
+            lock_cfg(&cfg).snaptap.enabled ^= true;
+            let _ = tx.send(ToggleReq::SnapTap);
             ctx.request_repaint();
         });
 
