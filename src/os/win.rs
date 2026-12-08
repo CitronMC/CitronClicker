@@ -64,6 +64,45 @@ static SNAP_PAIRS: AtomicU8 = AtomicU8::new(0);
 /// for longer than a few instructions
 static SNAP: Mutex<super::snaptap::SnapState> = Mutex::new(super::snaptap::SnapState::new());
 
+/// input the hooks want sent. a hook must never call SendInput itself: the injected event has to
+/// pass the same hooks, and on bedrock that wait hung the hook thread and every other program's
+/// SendInput with it, for good. so the hooks hand it to the injector thread and return at once.
+enum Inject {
+    Wheel(i32),
+    Key((u16, bool), bool),
+}
+static INJECT_TX: OnceLock<mpsc::SyncSender<Inject>> = OnceLock::new();
+
+/// queue input for the injector thread. never waits: a full queue drops it
+fn inject(what: Inject) {
+    if let Some(tx) = INJECT_TX.get() {
+        let _ = tx.try_send(what);
+    }
+}
+
+/// the injector thread, started once with the first hook. it sends what the hooks queued, right
+/// away and ahead of the click threads
+fn start_injector() {
+    if INJECT_TX.get().is_some() {
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel::<Inject>(256);
+    if INJECT_TX.set(tx).is_err() {
+        return;
+    }
+    thread::spawn(move || {
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+        while let Ok(what) = rx.recv() {
+            match what {
+                Inject::Wheel(delta) => send_wheel(delta),
+                Inject::Key(sc, up) => snap_send(sc, up),
+            }
+        }
+    });
+}
+
 pub fn begin_timer_period() {
     // 1ms timer res so sleep(1) is tight enough to only spin the last ~2ms of a cycle
     unsafe {
@@ -100,11 +139,11 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let delta = (info.mouseData >> 16) as u16 as i16 as i32;
             WHEEL_ACC.fetch_add(delta, Ordering::Relaxed);
             if block {
-                // swallowing it keeps the window's wheel message from java. raw input has already
-                // gone out by the time a hook runs, and bedrock steps the hotbar from that, so
-                // there the slot is put back by turning the wheel the other way at once
+                // swallowing it keeps the window's wheel message from java. bedrock reads the
+                // wheel through GameInput, which no hook stops, so there the slot is put back by
+                // turning the wheel the other way at once
                 if WHEEL_COUNTER.load(Ordering::Relaxed) {
-                    send_wheel(-delta);
+                    inject(Inject::Wheel(-delta));
                 }
                 return 1;
             }
@@ -154,12 +193,12 @@ fn snap_key(vk: u16, down: bool, scan: u16, ext: bool) -> bool {
     let act = st.key(pairs, vk, down, (scan, ext));
     drop(st);
     if let Some((sc, up)) = act.send {
-        snap_send(sc, up);
+        inject(Inject::Key(sc, up));
     }
     act.swallow
 }
 
-/// one key by scancode, marked as snaptap's. never waits on anything: it runs inside the hook
+/// one key by scancode, marked as snaptap's. never call it from a hook (see Inject)
 fn snap_send((scan, ext): (u16, bool), up: bool) {
     if scan == 0 {
         return;
@@ -215,8 +254,8 @@ pub fn set_wheel_block(block: bool, counter: bool) {
     WHEEL_BLOCK.store(block, Ordering::Relaxed);
 }
 
-/// a wheel turn of our own, marked so the hook never takes it for yours. runs inside the hook, so
-/// it never waits on anything
+/// a wheel turn of our own, marked so the hook never takes it for yours. never call it from a hook
+/// (see Inject)
 fn send_wheel(delta: i32) {
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -242,6 +281,7 @@ pub fn button_down(is_left: bool) -> bool {
 
 /// spawn the hook thread (installs wh_mouse_ll + pumps). returns its tid for shutdown.
 pub fn start_input_hook() -> u32 {
+    start_injector();
     let (tx, rx) = mpsc::channel::<u32>();
     thread::spawn(move || unsafe {
         let hmod = GetModuleHandleW(ptr::null());
