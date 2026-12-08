@@ -273,7 +273,10 @@ pub fn button_down(is_left: bool) -> bool {
 }
 
 // the wheel isn't read on linux: the scroll clicker has nothing to count
-pub fn set_wheel_block(_block: bool) {}
+pub fn set_wheel_block(_block: bool, _counter: bool) {}
+pub fn bedrock_active() -> bool {
+    false
+}
 // snaptap and keyboard sounds need a keyboard hook; on linux there's none yet
 pub fn set_snaptap(_pairs: u8, _keys: [u16; 4]) {}
 pub fn key_events() -> Option<std::sync::mpsc::Receiver<super::KeyEvent>> {

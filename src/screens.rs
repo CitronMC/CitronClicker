@@ -242,29 +242,31 @@ impl CitronApp {
         let p = ui.painter().with_clip_rect(win.shrink(6.0));
         match self.background.kind {
             BgKind::None => {}
+            // the patterns sit on the panel itself, so they get no dim layer: under one they were
+            // too faint to see at all
             BgKind::Grid => {
-                let st = Stroke::new(1.0_f32, ui::alpha(TEXT, 0.03));
-                let mut x = win.left() + 14.0;
+                let st = Stroke::new(1.0_f32, ui::alpha(TEXT, 0.06));
+                let mut x = win.left() + 12.0;
                 while x < win.right() {
                     p.line_segment([Pos2::new(x, win.top()), Pos2::new(x, win.bottom())], st);
-                    x += 28.0;
+                    x += 24.0;
                 }
-                let mut y = win.top() + 14.0;
+                let mut y = win.top() + 12.0;
                 while y < win.bottom() {
                     p.line_segment([Pos2::new(win.left(), y), Pos2::new(win.right(), y)], st);
-                    y += 28.0;
+                    y += 24.0;
                 }
             }
             BgKind::Dots => {
-                let c = ui::alpha(TEXT, 0.08);
-                let mut y = win.top() + 11.0;
+                let c = ui::alpha(TEXT, 0.17);
+                let mut y = win.top() + 9.0;
                 while y < win.bottom() {
-                    let mut x = win.left() + 11.0;
+                    let mut x = win.left() + 9.0;
                     while x < win.right() {
-                        p.circle_filled(Pos2::new(x, y), 1.1, c);
-                        x += 22.0;
+                        p.circle_filled(Pos2::new(x, y), 1.25, c);
+                        x += 18.0;
                     }
-                    y += 22.0;
+                    y += 18.0;
                 }
             }
             BgKind::Image => {
@@ -282,7 +284,7 @@ impl CitronApp {
                 }
             }
         }
-        if self.background.kind != BgKind::None {
+        if self.background.kind == BgKind::Image {
             ui.painter().rect_filled(
                 win,
                 CornerRadius::same(16),
@@ -468,16 +470,16 @@ impl CitronApp {
             ui.horizontal(|ui| {
                 ui.set_height(44.0);
                 ui::row_label(ui, "Hold to click", LABEL_W);
+                // a keycap like every other bind; unset, it's this clicker's own button
                 let shown = if trigger_vk_of(&ck.trigger) == 0 {
-                    if is_left { "Left mouse button" } else { "Right mouse button" }
+                    if is_left { "Left Click" } else { "Right Click" }
                 } else {
                     ck.trigger.as_str()
                 };
-                ui.label(RichText::new(shown).font(ui::body(13.0)).color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if rebind == Some(trig) {
-                        ui::keycap(ui, "", true, accent);
-                    } else if ui::text_btn(ui, "Change").clicked() {
+                    let cap = ui::keycap(ui, shown, rebind == Some(trig), accent)
+                        .on_hover_text("Hold this to click. Esc while binding puts it back to the mouse button");
+                    if cap.clicked() {
                         arm = Some(trig);
                     }
                 });
@@ -550,9 +552,7 @@ impl CitronApp {
             ui.label(RichText::new("Scroll to click").font(ui::title_sb(15.0)).color(TEXT));
             wrapped(
                 ui,
-                "Every notch of the wheel owes a click. Spin it and the clicks come out at up to the max \
-                 speed; turn the other way or stop for a moment and whatever is still owed is dropped. \
-                 While it runs the game never sees the wheel, so your hotbar slot stays put.",
+                "Every notch of your scroll wheel becomes a click.",
                 12.0,
                 SUB,
             );
@@ -1307,7 +1307,7 @@ impl CitronApp {
                     ui.label(RichText::new(note).font(ui::body(12.0)).color(AMBER));
                 }
             }
-            if self.background.kind != BgKind::None {
+            if self.background.kind == BgKind::Image {
                 ui::slider_row(ui, "Dim", 44.0, &mut self.background.dim, 0.0..=95.0, 0, "%", accent);
             }
         });

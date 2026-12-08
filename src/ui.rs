@@ -867,9 +867,10 @@ pub fn wordmark(ui: &mut Ui, accent: Color32) {
     let d = 1.17 * xh;
     let fruit_h = d / Art::Fruit.aspect();
     let tag_w = text_width(ui, "v3", mono(10.5)) + 10.0;
-    // the "n" brings its own side bearing (about 2 points at this size) and the round slice reads
-    // further from a straight stem than the r's arm does, so the right gap is mostly the n's own
-    let (gap_l, gap_r) = (2.0, 0.3);
+    // the "n" brings its own side bearing (about 2 points at this size), so the right gap is mostly
+    // the n's own. on the left only the r's arm reaches toward the slice, and up where the slice
+    // already curves away, so the slice tucks in close under it
+    let (gap_l, gap_r) = (0.5, 0.3);
     let total = citr.size().x + gap_l + d + gap_r + n.size().x + 8.0 + tag_w;
     let (r, _) = ui.allocate_exact_size(Vec2::new(total, 30.0), Sense::hover());
     // the text is centred on the row like everywhere else; everything else hangs off its baseline

@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW,
+    SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, CallNextHookEx, DispatchMessageW, EnumWindows, FindWindowW,
@@ -47,6 +48,9 @@ static SEND_LOCK: Mutex<()> = Mutex::new(());
 static WHEEL_ACC: AtomicI32 = AtomicI32::new(0);
 /// while set, wheel events stop at the hook and never reach the game
 static WHEEL_BLOCK: AtomicBool = AtomicBool::new(false);
+/// the game in front reads the wheel as raw input (bedrock): a hook can't stop that, so each notch
+/// that gets through is answered with the opposite one
+static WHEEL_COUNTER: AtomicBool = AtomicBool::new(false);
 /// what citron puts in the extra info of the keys it presses, so the keyboard hook can tell its
 /// own presses from yours
 const CITRON_MARK: usize = 0xC17C_11C4;
@@ -84,13 +88,24 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 && lparam != 0 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         if wparam as u32 == WM_MOUSEWHEEL {
-            // the wheel counts whoever turned it: citron never scrolls, and mouse software (smooth
-            // scrolling, remapped buttons) sends its wheel as injected input, which would otherwise
-            // slip past the clicker and the block and change the hotbar slot.
+            let block = WHEEL_BLOCK.load(Ordering::Relaxed);
+            if info.dwExtraInfo == CITRON_MARK {
+                // our own answering notch: never a turn of yours, and kept from the window too
+                return if block { 1 } else { unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) } };
+            }
+            // the wheel counts whoever turned it: mouse software (smooth scrolling, remapped
+            // buttons) sends its wheel as injected input, which would otherwise slip past the
+            // clicker and the block and change the hotbar slot.
             // the high word is a signed delta: +120 per notch away, -120 toward you
             let delta = (info.mouseData >> 16) as u16 as i16 as i32;
             WHEEL_ACC.fetch_add(delta, Ordering::Relaxed);
-            if WHEEL_BLOCK.load(Ordering::Relaxed) {
+            if block {
+                // swallowing it keeps the window's wheel message from java. raw input has already
+                // gone out by the time a hook runs, and bedrock steps the hotbar from that, so
+                // there the slot is put back by turning the wheel the other way at once
+                if WHEEL_COUNTER.load(Ordering::Relaxed) {
+                    send_wheel(-delta);
+                }
                 return 1;
             }
         } else if info.flags & LLMHF_INJECTED == 0 {
@@ -193,9 +208,25 @@ pub fn key_events() -> Option<mpsc::Receiver<super::KeyEvent>> {
     Some(rx)
 }
 
-/// swallow (or pass on) the wheel from here on
-pub fn set_wheel_block(block: bool) {
+/// swallow (or pass on) the wheel from here on. `counter`: the game reads the wheel as raw input,
+/// so answer each notch with the opposite one as well
+pub fn set_wheel_block(block: bool, counter: bool) {
+    WHEEL_COUNTER.store(counter, Ordering::Relaxed);
     WHEEL_BLOCK.store(block, Ordering::Relaxed);
+}
+
+/// a wheel turn of our own, marked so the hook never takes it for yours. runs inside the hook, so
+/// it never waits on anything
+fn send_wheel(delta: i32) {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: delta as u32, dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: CITRON_MARK },
+        },
+    };
+    unsafe {
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
 }
 
 /// wheel units turned since the last call, signed (away from you is positive)
@@ -650,6 +681,16 @@ fn hwnd_is_mc(hwnd: HWND) -> bool {
         return title_suggests_minecraft(&title);
     }
     false
+}
+
+/// the focused window is bedrock, which reads the mouse wheel as raw input
+pub fn bedrock_active() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() || has_render_class(&window_class(hwnd).to_lowercase()) {
+        return false;
+    }
+    window_class(hwnd).eq_ignore_ascii_case("bedrock")
+        || matches!(foreground_process_name(hwnd).to_lowercase().as_str(), "minecraft.windows" | "minecraft")
 }
 
 /// true when mc is the focused window, gates clicking in "only in-game"
