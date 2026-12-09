@@ -9,13 +9,13 @@ use std::sync::OnceLock;
 use std::thread;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Media::timeBeginPeriod;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess, SetThreadPriority,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcessId, OpenEventW, SetEvent, WaitForSingleObject, GetCurrentThread, GetCurrentThreadId, OpenProcess, SetThreadPriority,
     THREAD_PRIORITY_TIME_CRITICAL,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
@@ -27,8 +27,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, CallNextHookEx, DispatchMessageW, EnumWindows, FindWindowW,
-    GetClassNameW, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    CURSOR_SHOWING, CURSORINFO, CallNextHookEx, DispatchMessageW, EnumWindows,
+    GetClassNameW, GetPropW, InternalGetWindowText, SetPropW, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXSMICON, SW_RESTORE,
     SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
@@ -466,7 +466,7 @@ pub fn any_window_focused() -> bool {
 /// can detect us. the handle leaks on purpose: the os frees the mutex when we exit (even on a
 /// hard kill), so the next launch starts clean.
 pub fn acquire_single_instance() -> bool {
-    let name: Vec<u16> = "Citron_v2_single_instance\0".encode_utf16().collect();
+    let name = wide("Citron_v2_single_instance\0");
     unsafe {
         let h = CreateMutexW(ptr::null(), 1, name.as_ptr());
         if h.is_null() {
@@ -476,25 +476,100 @@ pub fn acquire_single_instance() -> bool {
             CloseHandle(h);
             return false;
         }
+        let evt = CreateEventW(ptr::null(), 0, 0, wide(SHOW_EVENT).as_ptr());
+        if !evt.is_null() {
+            let _ = SHOW_EVT.set(evt as usize);
+        }
         true
     }
 }
 
-/// best effort: surface an already-running instance's window (e.g. when it's minimized or in tray)
+/// a second launch sets this to ask the running one to come forward
+const SHOW_EVENT: &str = "Local\\Citron_v3_show\0";
+/// the property our main window carries. Citron Bedrock's window is called Citron as well, so a
+/// title says nothing about whose window it is.
+const WINDOW_MARK: &str = "CitronV3Window\0";
+static SHOW_EVT: OnceLock<usize> = OnceLock::new();
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// true once each time a second launch asked us to show ourselves
+pub fn show_requested() -> bool {
+    SHOW_EVT
+        .get()
+        .is_some_and(|&h| unsafe { WaitForSingleObject(h as HANDLE, 0) } == WAIT_OBJECT_0)
+}
+
+/// the first top-level window `pick` takes, hidden ones included
+fn find_window(pick: &dyn Fn(HWND) -> bool) -> HWND {
+    struct Find<'a> {
+        pick: &'a dyn Fn(HWND) -> bool,
+        found: HWND,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lparam: isize) -> i32 {
+        let f = unsafe { &mut *(lparam as *mut Find) };
+        if (f.pick)(hwnd) {
+            f.found = hwnd;
+            return 0;
+        }
+        1
+    }
+    let mut f = Find { pick, found: ptr::null_mut() };
+    unsafe { EnumWindows(Some(each), &mut f as *mut Find as isize) };
+    f.found
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid
+}
+
+/// best effort: bring the running instance forward, even out of the tray, and tell it so it knows
+/// it's showing again
 pub fn focus_existing_window() {
-    let title: Vec<u16> = "Citron\0".encode_utf16().collect();
+    let me = unsafe { GetCurrentProcessId() };
+    let mark = wide(WINDOW_MARK);
+    let mut hwnd = find_window(&|h| window_pid(h) != me && !unsafe { GetPropW(h, mark.as_ptr()) }.is_null());
+    if hwnd.is_null() {
+        // a build from before the mark (v2 shares the lock): a winit window called Citron.
+        // Citron Bedrock's window has a class of its own, so this never lands on it
+        hwnd = find_window(&|h| window_pid(h) != me && stored_title(h) == "Citron" && window_class(h) == "Window Class");
+    }
     unsafe {
-        let hwnd = FindWindowW(ptr::null(), title.as_ptr());
         if !hwnd.is_null() {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
         }
+        let evt = OpenEventW(EVENT_MODIFY_STATE, 0, wide(SHOW_EVENT).as_ptr());
+        if !evt.is_null() {
+            SetEvent(evt);
+            CloseHandle(evt);
+        }
     }
 }
 
+/// put our mark on the main window, so a second launch finds it and not Citron Bedrock's
+pub fn mark_own_window() {
+    let hwnd = self_hwnd();
+    if !hwnd.is_null() {
+        unsafe { SetPropW(hwnd, wide(WINDOW_MARK).as_ptr(), 1 as HANDLE) };
+    }
+}
+
+/// our main window: one of our own process (the tray menu is too, so the title picks between them)
 fn self_hwnd() -> HWND {
-    let title: Vec<u16> = "Citron\0".encode_utf16().collect();
-    unsafe { FindWindowW(ptr::null(), title.as_ptr()) }
+    let me = unsafe { GetCurrentProcessId() };
+    find_window(&|h| window_pid(h) == me && stored_title(h) == "Citron")
+}
+
+/// a window's title as windows keeps it. GetWindowTextW asks a window of our own process for it
+/// with a message, and on the first frame, before the window is up, that kept it from ever
+/// showing; this reads it without asking.
+fn stored_title(hwnd: HWND) -> String {
+    read_w(|p, c| unsafe { InternalGetWindowText(hwnd, p, c) })
 }
 
 /// hide (or restore) the window from screen capture / screen-share. WDA_EXCLUDEFROMCAPTURE (0x11,

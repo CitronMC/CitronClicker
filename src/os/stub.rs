@@ -61,3 +61,9 @@ pub fn set_snaptap(_pairs: u8, _keys: [u16; 4]) {}
 pub fn key_events() -> Option<std::sync::mpsc::Receiver<super::KeyEvent>> {
     None
 }
+
+pub fn mark_own_window() {}
+
+pub fn show_requested() -> bool {
+    false
+}

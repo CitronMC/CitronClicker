@@ -421,3 +421,9 @@ pub fn acquire_single_instance() -> bool {
     true
 }
 pub fn focus_existing_window() {}
+
+pub fn mark_own_window() {}
+
+pub fn show_requested() -> bool {
+    false
+}

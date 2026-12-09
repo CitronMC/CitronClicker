@@ -1,7 +1,8 @@
 //! macros. a macro is a list of steps (switch to a hotbar slot, attack, use, press a key, wait).
-//! presets ship with the app: the user only changes which slots they use, the waits, the key and
-//! whether it's on, so preset names and wording can improve without breaking configs. custom macros
-//! are the user's own, built step by step or written as a script; both edit the same steps.
+//! presets ship with the app as examples: every part of one can be changed, and Reset puts the
+//! shipped one back. one nobody touched follows the shipped preset, so its wording can improve in
+//! an update. custom macros are the user's own. both are built step by step or written as a
+//! script, and both views edit the same steps.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,8 @@ pub struct Role {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Step {
-    /// press the hotbar key of `role` (presets)
+    /// press the hotbar key of `role`. only configs from before presets could be edited hold it;
+    /// loading turns it into `Hotbar`
     Slot { role: usize, label: String },
     Attack { label: String },
     Use { label: String },
@@ -35,8 +37,13 @@ pub enum Step {
     },
     /// a run of attacks: `count` presses, each min..max ms after the one before
     Spam { label: String, count: u32, min: f32, max: f32 },
-    /// press the hotbar key of slot 1-9 directly (custom macros)
-    Hotbar { slot: u8 },
+    /// press the hotbar key of slot 1-9. `back` only changes the wording: "Back to weapon" for the
+    /// switch that returns to where the macro started
+    Hotbar {
+        slot: u8,
+        #[serde(default)]
+        back: bool,
+    },
     /// press any key or mouse button by name
     Key { key: String },
 }
@@ -53,10 +60,13 @@ pub struct Macro {
     /// presets: the slots the macro needs, by role. custom macros: names the user gave slots
     pub roles: Vec<Role>,
     pub steps: Vec<Step>,
-    /// custom macros only: the script as the user wrote it, comments and all. visual edits rewrite
-    /// it from the steps; a script edit that parses replaces the steps.
+    /// the script as the user wrote it, comments and all. visual edits rewrite it from the steps;
+    /// a script edit that parses replaces the steps.
     #[serde(default)]
     pub script: String,
+    /// presets only: changed from the shipped one, so it keeps its own steps from then on
+    #[serde(default)]
+    pub edited: bool,
 }
 
 /// the longest wait a step may hold, in ms
@@ -67,6 +77,8 @@ pub const MAX_SPAM: u32 = 100;
 pub const MAX_SPAM_GAP: f32 = 500.0;
 /// the longest a slot name can be
 pub const MAX_SLOT_NAME: usize = 24;
+/// the longest note a step can carry
+pub const MAX_NOTE: usize = 40;
 
 impl Step {
     pub fn attack() -> Self {
@@ -80,6 +92,38 @@ impl Step {
     }
     pub fn spam(count: u32, min: f32, max: f32) -> Self {
         Step::Spam { label: "Spam".into(), count, min, max }
+    }
+
+    /// what the step says about itself beyond its kind, like "Before the mace". a script carries
+    /// it as the comment on the step's line.
+    pub fn note(&self) -> Option<&str> {
+        let (label, plain) = match self {
+            Step::Attack { label } => (label, "Attack"),
+            Step::Use { label } => (label, "Use"),
+            Step::Wait { label, .. } => (label, "Wait"),
+            Step::Spam { label, .. } => (label, "Spam"),
+            _ => return None,
+        };
+        (!label.trim().is_empty() && label != plain).then_some(label.as_str())
+    }
+
+    /// give the step a note; steps that can't carry one ignore it
+    fn set_note(&mut self, note: &str) {
+        let note: String = note.trim().chars().take(MAX_NOTE).collect();
+        if note.is_empty() {
+            return;
+        }
+        if let Step::Attack { label } | Step::Use { label } | Step::Wait { label, .. } | Step::Spam { label, .. } = self {
+            *label = note;
+        }
+    }
+}
+
+/// a script line cut into its code and the comment after it
+fn split_comment(raw: &str) -> (&str, &str) {
+    match [raw.find('#'), raw.find("//")].into_iter().flatten().min() {
+        Some(i) => (&raw[..i], raw[i..].trim_start_matches(['#', '/']).trim()),
+        None => (raw, ""),
     }
 }
 
@@ -111,7 +155,7 @@ fn fmt_ms(min: f32, max: f32) -> String {
 /// a new, empty custom macro with an id no other macro has
 pub fn new_custom(existing: &[Macro]) -> Macro {
     let n = (1..).find(|n| !existing.iter().any(|m| m.id == format!("custom-{n}"))).unwrap_or(1);
-    let steps = vec![Step::Hotbar { slot: 2 }, Step::attack(), Step::wait_range(60.0, 70.0), Step::Hotbar { slot: 1 }];
+    let steps = vec![to(2), Step::attack(), Step::wait_range(60.0, 70.0), back(1)];
     Macro {
         id: format!("custom-{n}"),
         name: format!("Macro {n}"),
@@ -123,24 +167,35 @@ pub fn new_custom(existing: &[Macro]) -> Macro {
         roles: Vec::new(),
         script: to_script(&steps),
         steps,
+        edited: false,
     }
 }
 
-/// a custom macro that starts as a copy of a preset, with its slots written out
+/// a custom macro that starts as a copy of a preset, slot names and all
 pub fn copy_of(preset: &Macro, existing: &[Macro]) -> Macro {
     let mut m = new_custom(existing);
     m.name = format!("{} copy", preset.name);
-    m.steps = preset
-        .steps
-        .iter()
-        .map(|s| match s {
-            Step::Slot { role, .. } => Step::Hotbar { slot: preset.roles.get(*role).map(|r| r.slot).unwrap_or(1) },
-            other => other.clone(),
-        })
-        .collect();
+    m.steps = preset.steps.clone();
     m.roles = preset.roles.clone();
     m.script = to_script(&m.steps);
     m
+}
+
+/// a slot's name as it reads mid-sentence, "Switch to wind charge": a capitalised word goes lower
+/// case, anything else (TNT, OP sword) stays as typed
+pub fn item_name(name: &str) -> String {
+    name.split(' ')
+        .map(|w| {
+            let mut rest = w.chars();
+            match rest.next() {
+                Some(first) if first.is_uppercase() && !rest.clone().any(char::is_uppercase) => {
+                    first.to_lowercase().chain(rest).collect()
+                }
+                _ => w.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// the name a custom macro gave a slot, if any
@@ -161,26 +216,32 @@ pub fn set_slot_name(m: &mut Macro, slot: u8, name: &str) {
 pub fn to_script(steps: &[Step]) -> String {
     let mut out = String::new();
     for s in steps {
-        let line = match s {
-            Step::Slot { .. } => continue, // presets only, never in a custom macro
-            Step::Hotbar { slot } => format!("slot {slot}"),
+        let mut line = match s {
+            Step::Slot { .. } => continue, // old configs only, gone once loaded
+            Step::Hotbar { slot, back: false } => format!("slot {slot}"),
+            Step::Hotbar { slot, back: true } => format!("back {slot}"),
             Step::Attack { .. } => "attack".into(),
             Step::Use { .. } => "use".into(),
             Step::Wait { min, max, .. } => format!("wait {}", fmt_ms(*min, *max)),
             Step::Spam { count, min, max, .. } => format!("spam {count} {}", fmt_ms(*min, *max)),
             Step::Key { key } => format!("key {key}"),
         };
+        if let Some(note) = s.note() {
+            line = format!("{line}  # {note}");
+        }
         out.push_str(&line);
         out.push('\n');
     }
     out
 }
 
-/// read a script into steps. one step per line; `#` or `//` starts a comment. the first bad line is
-/// reported with its number.
+/// read a script into steps. one step per line; `#` or `//` starts a comment, and a comment after
+/// an attack, use, wait or spam becomes that step's note. the first bad line is reported with its
+/// number.
 ///
 /// ```text
 /// slot 2       switch to hotbar slot 2
+/// back 1       the same for slot 1, worded as going back to it
 /// attack       left click
 /// use          right click
 /// wait 50      wait 50 ms, counted from the previous press
@@ -195,8 +256,8 @@ pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let n = i + 1;
-        let line = raw.split('#').next().unwrap_or("");
-        let line = line.split("//").next().unwrap_or("").trim();
+        let (line, note) = split_comment(raw);
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
@@ -205,10 +266,10 @@ pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
             None => (line.to_ascii_lowercase(), ""),
         };
         let no_arg = |s: Step| if arg.is_empty() { Ok(s) } else { Err(format!("Line {n}: {cmd} takes nothing after it")) };
-        let step = match cmd.as_str() {
-            "slot" | "hotbar" => match arg.parse::<u8>() {
-                Ok(s) if (1..=9).contains(&s) => Step::Hotbar { slot: s },
-                _ => return Err(format!("Line {n}: slot needs a number from 1 to 9")),
+        let mut step = match cmd.as_str() {
+            "slot" | "hotbar" | "back" => match arg.parse::<u8>() {
+                Ok(s) if (1..=9).contains(&s) => Step::Hotbar { slot: s, back: cmd == "back" },
+                _ => return Err(format!("Line {n}: {cmd} needs a number from 1 to 9")),
             },
             "attack" | "hit" | "click" => no_arg(Step::attack())?,
             "use" | "rightclick" => no_arg(Step::use_item())?,
@@ -244,8 +305,9 @@ pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
                 let name = canonical_key(arg).ok_or_else(|| format!("Line {n}: unknown key \"{arg}\""))?;
                 Step::Key { key: name }
             }
-            _ => return Err(format!("Line {n}: unknown step \"{cmd}\". Use slot, attack, use, wait, spam or key")),
+            _ => return Err(format!("Line {n}: unknown step \"{cmd}\". Use slot, back, attack, use, wait, spam or key")),
         };
+        step.set_note(note);
         steps.push(step);
     }
     Ok(steps)
@@ -275,8 +337,11 @@ pub fn default_hotbar() -> [String; 9] {
     std::array::from_fn(|i| (i + 1).to_string())
 }
 
-fn slot(role: usize, label: &str) -> Step {
-    Step::Slot { role, label: label.into() }
+fn to(slot: u8) -> Step {
+    Step::Hotbar { slot, back: false }
+}
+fn back(slot: u8) -> Step {
+    Step::Hotbar { slot, back: true }
 }
 fn attack(label: &str) -> Step {
     Step::Attack { label: label.into() }
@@ -294,6 +359,7 @@ fn spam(label: &str, count: u32, min: f32, max: f32) -> Step {
     Step::Spam { label: label.into(), count, min, max }
 }
 
+/// a preset. `roles` names the slots it uses; no two share a slot.
 fn mk(id: &str, name: &str, group: Group, desc: &str, roles: &[(&str, u8)], steps: Vec<Step>) -> Macro {
     Macro {
         id: id.into(),
@@ -304,8 +370,9 @@ fn mk(id: &str, name: &str, group: Group, desc: &str, roles: &[(&str, u8)], step
         key: "None".into(),
         only_ingame: true,
         roles: roles.iter().map(|(n, s)| Role { name: (*n).into(), slot: *s }).collect(),
+        script: to_script(&steps),
         steps,
-        script: String::new(),
+        edited: false,
     }
 }
 
@@ -317,12 +384,7 @@ fn swap(id: &str, name: &str, group: Group, desc: &str, item: &str, item_slot: u
         group,
         desc,
         &[(item, item_slot), ("Weapon", 1)],
-        vec![
-            slot(0, &format!("Switch to {}", item.to_lowercase())),
-            act,
-            wait("Before switching back", back_ms),
-            slot(1, "Back to weapon"),
-        ],
+        vec![to(item_slot), act, wait("Before switching back", back_ms), back(1)],
     )
 }
 
@@ -339,13 +401,13 @@ pub fn presets() -> Vec<Macro> {
             "The axe knocks the shield down, then the mace lands on the open guard. Trigger it while you fall.",
             &[("Axe", 2), ("Mace", 3), ("Weapon", 1)],
             vec![
-                slot(0, "Switch to axe"),
+                to(2),
                 attack("Attack"),
                 wait_range("Before the mace", 60.0, 70.0),
-                slot(1, "Switch to mace"),
+                to(3),
                 attack("Attack"),
                 wait("Before switching back", 100.0),
-                slot(2, "Back to weapon"),
+                back(1),
             ],
         ),
         mk(
@@ -354,13 +416,7 @@ pub fn presets() -> Vec<Macro> {
             Combat,
             "The axe knocks the shield down, then your weapon hits before they can raise it again.",
             &[("Axe", 2), ("Weapon", 1)],
-            vec![
-                slot(0, "Switch to axe"),
-                attack("Attack"),
-                wait_range("Before the hit", 60.0, 70.0),
-                slot(1, "Back to weapon"),
-                attack("Attack"),
-            ],
+            vec![to(2), attack("Attack"), wait_range("Before the hit", 60.0, 70.0), back(1), attack("Attack")],
         ),
         // every blocked hit costs the shield 1 + the blocked damage in durability, even while the
         // target is immune, and a blocked hit doesn't end the fall. hits spread over a dive wear it
@@ -371,12 +427,7 @@ pub fn presets() -> Vec<Macro> {
             Combat,
             "Rains mace hits on a raised shield while you fall. Each blocked hit wears it down until it breaks.",
             &[("Mace", 3), ("Weapon", 1)],
-            vec![
-                slot(0, "Switch to mace"),
-                spam("Hits on the shield", 20, 40.0, 50.0),
-                wait("Before switching back", 60.0),
-                slot(1, "Back to weapon"),
-            ],
+            vec![to(3), spam("Hits on the shield", 20, 40.0, 50.0), wait("Before switching back", 60.0), back(1)],
         ),
         swap(
             "breach",
@@ -441,44 +492,97 @@ pub fn presets() -> Vec<Macro> {
     ]
 }
 
-/// presets with the user's choices laid over them. text always comes from the shipped preset;
-/// only what the user can change (on, key, slots, wait times) is taken from the saved copy, and
-/// only where the shapes still line up.
+/// the shipped preset with this id
+pub fn preset(id: &str) -> Option<Macro> {
+    presets().into_iter().find(|p| p.id == id)
+}
+
+/// the same macro, leaving out how it's triggered (key, on, only in minecraft) and the script's
+/// spelling
+fn same_content(a: &Macro, b: &Macro) -> bool {
+    let slots = |m: &Macro| {
+        let mut r = m.roles.clone();
+        r.sort_by_key(|r| r.slot);
+        r
+    };
+    a.name == b.name && a.steps == b.steps && slots(a) == slots(b)
+}
+
+/// a preset still the way it shipped
+pub fn is_shipped(m: &Macro) -> bool {
+    preset(&m.id).is_some_and(|p| same_content(m, &p))
+}
+
+/// put a preset back the way it shipped. the key, the switch and "only in minecraft" stay: they
+/// say how it's used, not what it does.
+pub fn reset(m: &mut Macro) {
+    if let Some(p) = preset(&m.id) {
+        let (enabled, key, only_ingame) = (m.enabled, std::mem::take(&mut m.key), m.only_ingame);
+        *m = p;
+        (m.enabled, m.key, m.only_ingame) = (enabled, key, only_ingame);
+    }
+}
+
+/// the macros list from a saved config: every preset, as saved if it was edited and as shipped if
+/// not, then the user's own
 pub fn merge(saved: &[Macro]) -> Vec<Macro> {
     presets()
         .into_iter()
-        .map(|mut p| {
-            if let Some(s) = saved.iter().find(|s| s.id == p.id) {
-                p.enabled = s.enabled;
-                p.key = s.key.clone();
-                p.only_ingame = s.only_ingame;
-                if s.roles.len() == p.roles.len() {
-                    for (r, sr) in p.roles.iter_mut().zip(&s.roles) {
-                        r.slot = sr.slot.clamp(1, 9);
-                    }
-                }
-                if s.steps.len() == p.steps.len() {
-                    for (st, ss) in p.steps.iter_mut().zip(&s.steps) {
-                        match (st, ss) {
-                            (Step::Wait { min, max, .. }, Step::Wait { min: a, max: b, .. }) => {
-                                (*min, *max) = ms_pair(*a, *b, MAX_WAIT);
-                            }
-                            (
-                                Step::Spam { count, min, max, .. },
-                                Step::Spam { count: c, min: a, max: b, .. },
-                            ) => {
-                                *count = (*c).clamp(1, MAX_SPAM);
-                                (*min, *max) = ms_pair(*a, *b, MAX_SPAM_GAP);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+        .map(|p| {
+            let Some(s) = saved.iter().find(|s| s.id == p.id) else { return p };
+            let mut m = if s.steps.iter().any(|st| matches!(st, Step::Slot { .. })) {
+                from_old_preset(&p, s)
+            } else if s.edited {
+                sanitize(s, &p.name)
+            } else {
+                p.clone()
+            };
+            if same_content(&m, &p) {
+                m = p.clone();
+            } else {
+                // what it says about itself and where it's listed stay the shipped preset's
+                m.edited = true;
+                (m.id, m.group, m.desc) = (p.id.clone(), p.group, p.desc.clone());
             }
-            p
+            (m.enabled, m.key, m.only_ingame) = (s.enabled, s.key.clone(), s.only_ingame);
+            m
         })
-        .chain(saved.iter().filter(|m| m.group == Group::Custom).map(sanitize_custom))
+        .chain(saved.iter().filter(|m| m.group == Group::Custom).map(|m| sanitize(m, "Macro")))
         .collect()
+}
+
+/// a preset saved before presets could be edited. it named its slots by role, and only the slot
+/// numbers and the times were the user's, so those go onto today's preset where the shapes line up.
+fn from_old_preset(p: &Macro, s: &Macro) -> Macro {
+    let mut m = p.clone();
+    if s.roles.len() == p.roles.len() {
+        // the shipped slots of a preset never repeat, so each one stands for one role
+        let moved: Vec<(u8, u8)> = p.roles.iter().zip(&s.roles).map(|(a, b)| (a.slot, b.slot.clamp(1, 9))).collect();
+        let to = |from: u8| moved.iter().find(|(f, _)| *f == from).map_or(from, |(_, t)| *t);
+        for st in &mut m.steps {
+            if let Step::Hotbar { slot, .. } = st {
+                *slot = to(*slot);
+            }
+        }
+        for r in &mut m.roles {
+            r.slot = to(r.slot);
+        }
+    }
+    if s.steps.len() == m.steps.len() {
+        for (st, ss) in m.steps.iter_mut().zip(&s.steps) {
+            match (st, ss) {
+                (Step::Wait { min, max, .. }, Step::Wait { min: a, max: b, .. }) => {
+                    (*min, *max) = ms_pair(*a, *b, MAX_WAIT);
+                }
+                (Step::Spam { count, min, max, .. }, Step::Spam { count: c, min: a, max: b, .. }) => {
+                    *count = (*c).clamp(1, MAX_SPAM);
+                    (*min, *max) = ms_pair(*a, *b, MAX_SPAM_GAP);
+                }
+                _ => {}
+            }
+        }
+    }
+    sanitize(&m, &p.name)
 }
 
 /// a saved ms pair put back in range and in order. a config from before waits had a range has no
@@ -489,8 +593,9 @@ fn ms_pair(a: f32, b: f32, top: f32) -> (f32, f32) {
     if b < a { (a, a) } else { (a, b) }
 }
 
-/// a saved custom macro, with anything a hand-edited config could break put back in range
-fn sanitize_custom(m: &Macro) -> Macro {
+/// a saved macro, with anything a hand-edited config could break put back in range. `fallback`
+/// names it when the name is blank.
+fn sanitize(m: &Macro, fallback: &str) -> Macro {
     let mut m = m.clone();
     // slot names: one per slot, in range, not empty
     let names = std::mem::take(&mut m.roles);
@@ -502,7 +607,7 @@ fn sanitize_custom(m: &Macro) -> Macro {
     m.steps.retain(|s| !matches!(s, Step::Slot { .. }));
     for s in &mut m.steps {
         match s {
-            Step::Hotbar { slot } => *slot = (*slot).clamp(1, 9),
+            Step::Hotbar { slot, .. } => *slot = (*slot).clamp(1, 9),
             Step::Wait { min, max, .. } => (*min, *max) = ms_pair(*min, *max, MAX_WAIT),
             Step::Spam { count, min, max, .. } => {
                 *count = (*count).clamp(1, MAX_SPAM);
@@ -512,7 +617,7 @@ fn sanitize_custom(m: &Macro) -> Macro {
         }
     }
     if m.name.trim().is_empty() {
-        m.name = "Macro".into();
+        m.name = fallback.into();
     }
     if parse_script(&m.script).ok().as_ref() != Some(&m.steps) {
         m.script = to_script(&m.steps);
@@ -850,6 +955,37 @@ mod tests {
         assert!(parse_script("spam 0 40").is_err());
         assert!(parse_script("spam 20").is_err());
         assert!(parse_script("spam 20 9999").is_err());
+
+        // back, and a comment after a step is its note
+        let steps = parse_script("slot 2 # axe\nwait 60-70  # Before the mace\nuse // Throw\nback 1\nattack #\n").unwrap();
+        assert_eq!(steps[0], Step::Hotbar { slot: 2, back: false }, "a slot carries no note");
+        assert_eq!(steps[1].note(), Some("Before the mace"));
+        assert_eq!(steps[2].note(), Some("Throw"));
+        assert_eq!(steps[3], Step::Hotbar { slot: 1, back: true });
+        assert_eq!(steps[4].note(), None, "an empty comment is no note");
+        assert_eq!(to_script(&steps), "slot 2\nwait 60-70  # Before the mace\nuse  # Throw\nback 1\nattack\n");
+        assert_eq!(parse_script(&to_script(&steps)).unwrap(), steps);
+        assert_eq!(parse_script("back 0").unwrap_err(), "Line 1: back needs a number from 1 to 9");
+    }
+
+    #[test]
+    fn every_preset_reads_back_from_its_script() {
+        for p in presets() {
+            assert_eq!(parse_script(&p.script).unwrap(), p.steps, "{}", p.id);
+            let mut slots: Vec<u8> = p.roles.iter().map(|r| r.slot).collect();
+            slots.sort();
+            slots.dedup();
+            assert_eq!(slots.len(), p.roles.len(), "{}: two roles on one slot", p.id);
+        }
+    }
+
+    #[test]
+    fn slot_names_read_mid_sentence() {
+        assert_eq!(item_name("Axe"), "axe");
+        assert_eq!(item_name("Wind charge"), "wind charge");
+        assert_eq!(item_name("Golden Apple"), "golden apple");
+        assert_eq!(item_name("TNT"), "TNT");
+        assert_eq!(item_name("OP sword"), "OP sword");
     }
 
     #[test]
@@ -865,7 +1001,7 @@ mod tests {
         // a hand-edited config with a duplicate and an out-of-range slot
         m.roles.push(Role { name: "dupe".into(), slot: 5 });
         m.roles.push(Role { name: "nope".into(), slot: 12 });
-        let clean = sanitize_custom(&m);
+        let clean = sanitize(&m, "Macro");
         assert_eq!(clean.roles.len(), 1);
         assert_eq!(slot_name(&clean, 5).map(|n| n.len()), Some(MAX_SLOT_NAME), "the first name wins");
     }
@@ -873,54 +1009,124 @@ mod tests {
     #[test]
     fn customs_survive_merge_and_get_cleaned() {
         let mut c = new_custom(&presets());
-        c.steps.push(Step::Hotbar { slot: 42 });
+        c.steps.push(Step::Hotbar { slot: 42, back: false });
         c.steps.push(Step::wait_range(f32::NAN, f32::NAN));
         c.script = "nonsense".into();
         let mut saved = presets();
         saved.push(c);
         let m = merge(&saved);
         let back = m.iter().find(|m| m.group == Group::Custom).expect("custom kept");
-        assert!(back.steps.iter().any(|s| matches!(s, Step::Hotbar { slot: 9 })));
+        assert!(back.steps.iter().any(|s| matches!(s, Step::Hotbar { slot: 9, .. })));
         assert!(back.steps.iter().any(|s| matches!(s, Step::Wait { min, max, .. } if *min == 0.0 && *max == 0.0)));
         assert_eq!(parse_script(&back.script).unwrap(), back.steps, "script rebuilt to match");
         assert_eq!(m.len(), presets().len() + 1);
     }
 
-    #[test]
-    fn merge_keeps_user_choices_but_not_text() {
-        let mut saved = presets();
-        saved[0].enabled = true;
-        saved[0].key = "R".into();
-        saved[0].roles[0].slot = 7;
-        saved[0].name = "renamed".into();
-        if let Step::Wait { min, max, .. } = &mut saved[0].steps[2] {
-            *min = 80.0;
-            *max = 0.0; // a config from before waits had a range
-        }
-        let drain = saved.iter().position(|m| m.id == "drain").unwrap();
-        if let Step::Spam { count, min, max, .. } = &mut saved[drain].steps[1] {
-            *count = 500;
-            *min = 30.0;
-            *max = 35.0;
-        }
-        let m = merge(&saved);
-        assert!(m[0].enabled);
-        assert_eq!(m[0].key, "R");
-        assert_eq!(m[0].roles[0].slot, 7);
-        assert_eq!(m[0].name, "Stun Slam");
-        assert!(matches!(m[0].steps[2], Step::Wait { min, max, .. } if min == 80.0 && max == 80.0));
-        assert!(matches!(m[drain].steps[1], Step::Spam { count, min, max, .. } if count == MAX_SPAM && min == 30.0 && max == 35.0));
+    /// a preset as configs saved it before presets could be edited: slots by role
+    fn as_old(p: &Macro) -> Macro {
+        let mut m = p.clone();
+        m.steps = p
+            .steps
+            .iter()
+            .map(|s| match s {
+                Step::Hotbar { slot, .. } => Step::Slot {
+                    role: p.roles.iter().position(|r| r.slot == *slot).unwrap(),
+                    label: "Switch".into(),
+                },
+                o => o.clone(),
+            })
+            .collect();
+        m.script = String::new();
+        m
     }
 
     #[test]
-    fn a_config_saved_before_ranged_waits_still_loads() {
-        // eframe stores the config as ron; a wait used to be a single `ms`
-        let old: Step = ron::from_str(r#"Wait(label:"Before the mace",ms:50.0)"#).unwrap();
-        assert_eq!(old, Step::Wait { label: "Before the mace".into(), min: 50.0, max: 0.0 });
+    fn untouched_presets_follow_the_shipped_ones() {
         let mut saved = presets();
-        saved[0].steps[2] = old;
+        saved[0].enabled = true;
+        saved[0].key = "R".into();
+        saved[0].only_ingame = false;
+        saved[0].name = "an older name".into(); // as if an update reworded it
         let m = merge(&saved);
-        assert!(matches!(m[0].steps[2], Step::Wait { min, max, .. } if min == 50.0 && max == 50.0), "a lone ms becomes a fixed wait");
+        assert!(m[0].enabled && !m[0].only_ingame);
+        assert_eq!(m[0].key, "R");
+        assert_eq!(m[0].name, "Stun Slam");
+        assert!(!m[0].edited);
+    }
+
+    #[test]
+    fn edited_presets_keep_every_change() {
+        let mut saved = presets();
+        let s = &mut saved[0];
+        s.edited = true;
+        s.name = "My slam".into();
+        s.desc = "not the user's to change".into();
+        s.steps.truncate(3);
+        s.steps.push(Step::Key { key: "F".into() });
+        set_slot_name(s, 2, "Netherite axe");
+        let drain = saved.iter().position(|m| m.id == "drain").unwrap();
+        saved[drain].edited = true;
+        if let Step::Spam { count, .. } = &mut saved[drain].steps[1] {
+            *count = 500;
+        }
+        let m = merge(&saved);
+        assert!(m[0].edited);
+        assert_eq!(m[0].name, "My slam");
+        assert_eq!(m[0].desc, presets()[0].desc);
+        assert_eq!(m[0].steps.len(), 4);
+        assert_eq!(slot_name(&m[0], 2), Some("Netherite axe"));
+        assert_eq!(parse_script(&m[0].script).unwrap(), m[0].steps);
+        assert!(matches!(m[drain].steps[1], Step::Spam { count, .. } if count == MAX_SPAM), "kept in range");
+
+        // edited back to the way it shipped: just the preset again
+        let mut saved = presets();
+        saved[1].edited = true;
+        assert!(!merge(&saved)[1].edited);
+    }
+
+    #[test]
+    fn reset_puts_a_preset_back_but_keeps_its_key() {
+        let mut m = presets()[0].clone();
+        m.enabled = true;
+        m.key = "R".into();
+        m.name = "mine".into();
+        m.steps.clear();
+        m.edited = true;
+        assert!(!is_shipped(&m));
+        reset(&mut m);
+        assert!(is_shipped(&m) && !m.edited);
+        assert!(m.enabled);
+        assert_eq!(m.key, "R");
+    }
+
+    #[test]
+    fn old_configs_carry_their_slots_and_times() {
+        let p = presets();
+        let mut old = as_old(&p[0]);
+        old.roles[0].slot = 7; // axe moved to 7
+        old.key = "R".into();
+        if let Step::Wait { min, max, .. } = &mut old.steps[2] {
+            *min = 80.0;
+            *max = 0.0; // and from before waits had a range
+        }
+        let m = merge(&[old]);
+        assert!(m[0].edited);
+        assert_eq!(m[0].key, "R");
+        assert_eq!(m[0].steps[0], Step::Hotbar { slot: 7, back: false });
+        assert_eq!(slot_name(&m[0], 7), Some("Axe"));
+        assert!(matches!(m[0].steps[2], Step::Wait { min, max, .. } if min == 80.0 && max == 80.0));
+        assert!(!m[0].steps.iter().any(|s| matches!(s, Step::Slot { .. })));
+
+        // one nobody changed is just the preset
+        let m = merge(&[as_old(&p[3])]);
+        assert!(!m[3].edited);
+        assert_eq!(m[3].steps, p[3].steps);
+
+        // eframe stores the config as ron; a wait used to be a single `ms`
+        let lone: Step = ron::from_str(r#"Wait(label:"Before the mace",ms:50.0)"#).unwrap();
+        assert_eq!(lone, Step::Wait { label: "Before the mace".into(), min: 50.0, max: 0.0 });
+        let hotbar: Step = ron::from_str("Hotbar(slot:4)").unwrap();
+        assert_eq!(hotbar, Step::Hotbar { slot: 4, back: false });
         let mut c = new_custom(&[]);
         c.steps = vec![ron::from_str(r#"Wait(label:"Wait",ms:80.0)"#).unwrap()];
         let m = merge(&[c]);
@@ -934,6 +1140,6 @@ mod tests {
         let c = copy_of(&p[0], &p);
         assert_eq!(slot_name(&c, 2), Some("Axe"));
         assert_eq!(slot_name(&c, 3), Some("Mace"));
-        assert!(c.steps.iter().any(|s| matches!(s, Step::Hotbar { slot: 3 })));
+        assert!(c.steps.iter().any(|s| matches!(s, Step::Hotbar { slot: 3, .. })));
     }
 }

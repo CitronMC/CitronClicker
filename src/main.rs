@@ -1026,7 +1026,7 @@ impl CitronApp {
                         macros::Step::Spam { count, min, max, .. } => {
                             MacroStep::Spam { count: *count, min: *min, max: max.max(*min) }
                         }
-                        macros::Step::Hotbar { slot } => MacroStep::Hotbar(self.hotbar_vk(*slot)),
+                        macros::Step::Hotbar { slot, .. } => MacroStep::Hotbar(self.hotbar_vk(*slot)),
                         macros::Step::Key { key } => MacroStep::Key(engine::vk_from_name(key)),
                     })
                     .collect(),
@@ -1417,11 +1417,22 @@ impl eframe::App for CitronApp {
         // bring back the size from last time (the window opens at the default size, then grows)
         if !self.size_applied {
             self.size_applied = true;
+            if !preview() {
+                os::mark_own_window();
+            }
             if let Some([w, h]) = self.win_size {
                 if w > WIN_W || h > WIN_H {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w.max(WIN_W), h.max(WIN_H))));
                 }
             }
+        }
+        // launched again while we run: that launch already put the window up, catch up with it
+        if os::show_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.hidden = false;
+            self.tray_menu = None;
         }
         let win = ctx.content_rect();
         if win.width() >= WIN_W - 1.0 && win.height() >= WIN_H - 1.0 {

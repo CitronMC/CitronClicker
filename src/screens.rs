@@ -79,6 +79,23 @@ pub(crate) fn tray_menu_item(ui: &mut Ui, glyph: char, label: &str, accent: Colo
 }
 
 /// the "New macro" row at the end of the list
+/// a quiet button that wants a second click within a few seconds, for what can't be undone
+fn confirm_btn(ui: &mut Ui, id: egui::Id, label: &str, again: &str) -> bool {
+    let now = ui.input(|i| i.time);
+    let armed = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < 4.0);
+    if armed {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    if ui::text_btn(ui, if armed { again } else { label }).clicked() {
+        if armed {
+            ui.data_mut(|d| d.remove::<f64>(id));
+            return true;
+        }
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+    false
+}
+
 fn new_row(ui: &mut Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
     let hov = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
@@ -687,12 +704,7 @@ impl CitronApp {
                                 match self.macro_sel {
                                     MacroSel::BlockHit => self.blockhit_detail(ui),
                                     MacroSel::SnapTap => self.snaptap_detail(ui),
-                                    MacroSel::Preset(i)
-                                        if self.macros.get(i).is_some_and(|m| m.group == Group::Custom) =>
-                                    {
-                                        self.custom_detail(ui, i)
-                                    }
-                                    MacroSel::Preset(i) => self.preset_detail(ui, i),
+                                    MacroSel::Preset(i) => self.macro_detail(ui, i),
                                 }
                             });
                     });
@@ -783,132 +795,26 @@ impl CitronApp {
         }
     }
 
-    fn preset_detail(&mut self, ui: &mut Ui, i: usize) {
+    /// one macro, a preset or the user's own: named here, built as a list of steps or written as a
+    /// script. both views edit the same steps. a preset also says what it's for, and once changed
+    /// it can be put back the way it shipped.
+    fn macro_detail(&mut self, ui: &mut Ui, i: usize) {
         let accent = self.accent;
         let ctx = ui.ctx().clone();
         let rebind = self.rebind;
         let hotbar = self.hotbar.clone();
-        let note = self.hotbar_note.clone();
+        let hb_note = self.hotbar_note.clone();
         let mut arm: Option<RebindTarget> = None;
-        let mut copy = false;
-        let Some(m) = self.macros.get_mut(i) else { return };
-
-        if detail_header(ui, &m.name, &m.desc, &m.key, rebind == Some(RebindTarget::Macro(i)), &mut m.enabled, accent) {
-            arm = Some(RebindTarget::Macro(i));
-        }
-        ui.add_space(16.0);
-
-        // the slots this macro uses are lit and named
-        let used: Vec<Option<String>> = (1..=9u8)
-            .map(|s| m.roles.iter().find(|r| r.slot == s).map(|r| r.name.clone()))
-            .collect();
-        let strip = hotbar_strip(ui, &hotbar, &used, rebind, note.as_deref(), None, accent);
-        arm = arm.or(strip.arm);
-        ui.add_space(14.0);
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Steps").font(ui::body(13.0)).color(LABEL));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                copy = ui::text_btn(ui, "Copy to my macros").clicked();
-            });
-        });
-        ui.add_space(2.0);
-        egui::Frame::default()
-            .fill(PANEL)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(12, 2))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let n = m.steps.len();
-                for si in 0..n {
-                    let left = matches!(m.steps[si], Step::Attack { .. });
-                    ui.horizontal(|ui| {
-                        ui.set_height(42.0);
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.label(RichText::new(format!("{}", si + 1)).font(ui::mono(10.5)).color(MUTED));
-                        match &mut m.steps[si] {
-                            Step::Slot { role, label } => {
-                                ui.label(RichText::new(label.as_str()).font(ui::body(13.0)).color(TEXT));
-                                let role = *role;
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some(r) = m.roles.get_mut(role) {
-                                        let mut v = r.slot as f32;
-                                        if ui::num_box(ui, &mut v, 1.0..=9.0, 0, 40.0, accent).changed() {
-                                            r.slot = v.round().clamp(1.0, 9.0) as u8;
-                                        }
-                                        sub(ui, "slot");
-                                    }
-                                });
-                            }
-                            Step::Attack { label } | Step::Use { label } => {
-                                ui.label(RichText::new(label.as_str()).font(ui::body(13.0)).color(TEXT));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    sub(ui, if left { "left click" } else { "right click" });
-                                });
-                            }
-                            Step::Wait { label, min, max } => {
-                                // fixed label width so every wait's slider starts at the same x.
-                                // two ends: the wait is picked between them each run
-                                ui::row_label(ui, label, 150.0);
-                                ui::range_controls(ui, label, min, max, 0.0..=500.0, 0, "ms", accent);
-                            }
-                            Step::Spam { label, count, min, max } => {
-                                // count, then the gap between hits: "20 x 40-50 ms"
-                                let lw = ui::text_width(ui, label, ui::body(13.0)) + 4.0;
-                                ui::row_label(ui, label, lw);
-                                let mut c = *count as f32;
-                                if ui::num_box(ui, &mut c, 1.0..=macros::MAX_SPAM as f32, 0, 38.0, accent)
-                                    .on_hover_text("How many hits")
-                                    .changed()
-                                {
-                                    *count = c.round().clamp(1.0, macros::MAX_SPAM as f32) as u32;
-                                }
-                                sub(ui, "×");
-                                ui::range_controls(ui, label, min, max, 20.0..=macros::MAX_SPAM_GAP, 0, "ms", accent);
-                            }
-                            // custom-macro steps; presets never hold them
-                            Step::Hotbar { .. } | Step::Key { .. } => {}
-                        }
-                    });
-                    if si + 1 < n {
-                        ui::hairline(ui);
-                    }
-                }
-            });
-        ui.add_space(6.0);
-        ui::checkbox(ui, &mut m.only_ingame, "Only in Minecraft", "", accent);
-
-        if let Some(edition) = strip.import {
-            self.import_hotbar(edition);
-        }
-        if copy {
-            let c = macros::copy_of(&self.macros[i], &self.macros);
-            self.macros.push(c);
-            self.macro_sel = MacroSel::Preset(self.macros.len() - 1);
-            self.macro_script_draft = None;
-            self.macro_script_err = None;
-        }
-        if let Some(t) = arm {
-            self.arm(&ctx, t);
-        }
-    }
-
-    /// a macro of the user's own: named here, built as a list of steps or written as a script. both
-    /// views edit the same steps.
-    fn custom_detail(&mut self, ui: &mut Ui, i: usize) {
-        let accent = self.accent;
-        let ctx = ui.ctx().clone();
-        let rebind = self.rebind;
-        let hotbar = self.hotbar.clone();
-        let note = self.hotbar_note.clone();
-        let mut arm: Option<RebindTarget> = None;
-        let mut delete = false;
+        let (mut delete, mut copy, mut reset) = (false, false, false);
         let mut edited = false; // a visual change: the script gets rewritten from the steps
         let mut view = usize::from(self.macro_script_view);
         // a script that doesn't parse yet is kept here until it does, so typing isn't lost
         let mut draft = self.macro_script_draft.take().filter(|(di, _)| *di == i).map(|(_, t)| t);
         let mut err = self.macro_script_err.take().filter(|_| draft.is_some());
         let Some(m) = self.macros.get_mut(i) else { return };
+        let preset = m.group != Group::Custom;
+        // a preset as it came into this frame, to tell when it's been changed
+        let before = preset.then(|| (m.name.clone(), m.roles.clone(), m.steps.clone()));
 
         ui.horizontal(|ui| {
             ui.set_height(32.0);
@@ -924,6 +830,10 @@ impl CitronApp {
                 });
             });
         });
+        if preset && !m.desc.is_empty() {
+            ui.add_space(6.0);
+            wrapped(ui, &m.desc, 12.5, SUB);
+        }
         ui.add_space(14.0);
 
         // a slot lights when a step switches to it; its name is whatever the user called it
@@ -931,35 +841,32 @@ impl CitronApp {
             .map(|s| {
                 m.steps
                     .iter()
-                    .any(|st| matches!(st, Step::Hotbar { slot } if *slot == s))
+                    .any(|st| matches!(st, Step::Hotbar { slot, .. } if *slot == s))
                     .then(|| macros::slot_name(m, s).unwrap_or("").to_string())
             })
             .collect();
-        let strip = hotbar_strip(ui, &hotbar, &used, rebind, note.as_deref(), Some(&mut self.slot_edit), accent);
+        let strip = hotbar_strip(ui, &hotbar, &used, rebind, hb_note.as_deref(), Some(&mut self.slot_edit), accent);
         arm = arm.or(strip.arm);
         if let Some((slot, name)) = &strip.rename {
             macros::set_slot_name(m, *slot, name);
         }
+        // what each slot is called, for the steps that switch to it
+        let names: Vec<Option<String>> = (1..=9u8).map(|s| macros::slot_name(m, s).map(str::to_string)).collect();
         ui.add_space(14.0);
 
         ui.horizontal(|ui| {
             ui.set_height(34.0);
             ui::segmented(ui, "macro_view", &["Visual", "Script"], &mut view);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // two clicks to delete: the first arms it for a few seconds
-                let did = egui::Id::new(("delete_macro", m.id.as_str()));
-                let now = ui.input(|inp| inp.time);
-                let armed = ui.data(|d| d.get_temp::<f64>(did)).is_some_and(|t| now - t < 4.0);
-                if armed {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-                }
-                if ui::text_btn(ui, if armed { "Click again to delete" } else { "Delete" }).clicked() {
-                    if armed {
-                        delete = true;
-                        ui.data_mut(|d| d.remove::<f64>(did));
-                    } else {
-                        ui.data_mut(|d| d.insert_temp(did, now));
+                if preset {
+                    copy = ui::text_btn(ui, "Copy to my macros").clicked();
+                    if m.edited {
+                        let id = egui::Id::new(("reset_macro", m.id.as_str()));
+                        reset = confirm_btn(ui, id, "Reset", "Click again to reset");
                     }
+                } else {
+                    let id = egui::Id::new(("delete_macro", m.id.as_str()));
+                    delete = confirm_btn(ui, id, "Delete", "Click again to delete");
                 }
             });
         });
@@ -1000,12 +907,38 @@ impl CitronApp {
                                 ui.add_space(10.0);
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
-                                    let body = |ui: &mut Ui, s: &str| {
-                                        ui.label(RichText::new(s).font(ui::body(13.0)).color(TEXT));
+                                    let body = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).font(ui::body(13.0)).color(TEXT));
+                                    // a fixed-width lead, so the sliders of every wait start at one x
+                                    let lead = |ui: &mut Ui, s: &str, w: f32| {
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+                                        ui::text(ui, Pos2::new(r.left(), r.center().y), Align2::LEFT_CENTER, s, ui::body(13.0), LABEL);
+                                        resp
+                                    };
+                                    // a preset's notes ("Before the mace") show on hover
+                                    let step_note = m.steps[si].note().map(str::to_string);
+                                    let noted = |r: egui::Response| match &step_note {
+                                        Some(n) => r.on_hover_text(n),
+                                        None => r,
                                     };
                                     match &mut m.steps[si] {
-                                        Step::Hotbar { slot } => {
-                                            body(ui, "Switch to slot");
+                                        Step::Hotbar { slot, back } => {
+                                            // "Switch to axe" once the slot has a name, like the presets read
+                                            let verb = if *back { "Back to" } else { "Switch to" };
+                                            match &names[(*slot).clamp(1, 9) as usize - 1] {
+                                                Some(n) => {
+                                                    let full = format!("{verb} {}", macros::item_name(n));
+                                                    let room = (ui.available_width() - 150.0).max(60.0);
+                                                    let shown = ui::ellipsize(ui, &full, ui::body(13.0), room);
+                                                    let r = body(ui, &shown);
+                                                    if shown != full {
+                                                        r.on_hover_text(full);
+                                                    }
+                                                    sub(ui, "slot");
+                                                }
+                                                None => {
+                                                    body(ui, &format!("{verb} slot"));
+                                                }
+                                            }
                                             let mut v = *slot as f32;
                                             if ui::num_box(ui, &mut v, 1.0..=9.0, 0, 40.0, accent).changed() {
                                                 *slot = v.round().clamp(1.0, 9.0) as u8;
@@ -1018,21 +951,21 @@ impl CitronApp {
                                             }
                                         }
                                         Step::Attack { .. } => {
-                                            body(ui, "Attack");
+                                            noted(body(ui, "Attack"));
                                             sub(ui, "left click");
                                         }
                                         Step::Use { .. } => {
-                                            body(ui, "Use");
+                                            noted(body(ui, "Use"));
                                             sub(ui, "right click");
                                         }
                                         Step::Wait { min, max, .. } => {
-                                            ui::row_label(ui, "Wait", 46.0);
+                                            noted(lead(ui, "Wait", 46.0));
                                             if ui::range_controls(ui, "wait", min, max, 0.0..=macros::MAX_WAIT, 0, "ms", accent) {
                                                 edited = true;
                                             }
                                         }
                                         Step::Spam { count, min, max, .. } => {
-                                            ui::row_label(ui, "Spam", 38.0);
+                                            noted(lead(ui, "Spam", 38.0));
                                             let mut c = *count as f32;
                                             if ui::num_box(ui, &mut c, 1.0..=macros::MAX_SPAM as f32, 0, 38.0, accent)
                                                 .on_hover_text("How many hits")
@@ -1079,7 +1012,7 @@ impl CitronApp {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 let full = m.steps.len() >= 64;
                 for (name, step) in [
-                    ("+ Slot", Step::Hotbar { slot: 1 }),
+                    ("+ Slot", Step::Hotbar { slot: 1, back: false }),
                     ("+ Attack", Step::attack()),
                     ("+ Use", Step::use_item()),
                     ("+ Wait", Step::wait_range(60.0, 70.0)),
@@ -1120,11 +1053,9 @@ impl CitronApp {
                     ui.label(RichText::new(e).font(ui::body(12.0)).color(AMBER));
                 }
                 None => {
-                    ui.label(
-                        RichText::new("slot 1-9   attack   use   wait <ms|lo-hi>   spam <n> <ms|lo-hi>   key <name>   # comment")
-                            .font(ui::mono(10.5))
-                            .color(SUB),
-                    );
+                    for line in ["slot 1-9   back 1-9   attack   use   key <name>", "wait <ms|lo-hi>   spam <n> <ms|lo-hi>   # note"] {
+                        ui.label(RichText::new(line).font(ui::mono(10.5)).color(SUB));
+                    }
                     sub(ui, "Steps with no wait between them go out together, in the same game tick. A wait counts from the press before it; 60-70 lands in the next tick.");
                 }
             }
@@ -1132,16 +1063,32 @@ impl CitronApp {
         ui.add_space(6.0);
         ui::checkbox(ui, &mut m.only_ingame, "Only in Minecraft", "", accent);
 
-        if edited {
+        if reset {
+            macros::reset(m);
+            draft = None;
+            err = None;
+        } else if edited {
             m.script = macros::to_script(&m.steps);
             draft = None;
             err = None;
+        }
+        if let Some((name, roles, steps)) = before {
+            if m.name != name || m.roles != roles || m.steps != steps {
+                m.edited = !macros::is_shipped(m);
+            }
         }
         self.macro_script_draft = draft.map(|t| (i, t));
         self.macro_script_err = err;
         self.macro_script_view = view == 1;
         if let Some(edition) = strip.import {
             self.import_hotbar(edition);
+        }
+        if copy {
+            let c = macros::copy_of(&self.macros[i], &self.macros);
+            self.macros.push(c);
+            self.macro_sel = MacroSel::Preset(self.macros.len() - 1);
+            self.macro_script_draft = None;
+            self.macro_script_err = None;
         }
         if delete {
             self.macros.remove(i);
