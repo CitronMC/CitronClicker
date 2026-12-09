@@ -23,10 +23,7 @@ pub fn release_many(_vks: &[i32]) {}
 pub fn button_down(_is_left: bool) -> bool {
     false
 }
-pub fn set_wheel_block(_block: bool, _counter: bool) {}
-pub fn bedrock_active() -> bool {
-    false
-}
+pub fn set_wheel_block(_block: bool) {}
 pub fn take_wheel() -> i32 {
     0
 }

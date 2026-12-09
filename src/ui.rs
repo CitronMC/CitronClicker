@@ -327,25 +327,39 @@ fn track(
     let drag_id = resp.id.with(id_salt).with("which");
     let mut lo = lo;
 
-    if let Some(pos) = resp.interact_pointer_pos() {
-        let which_hi = if resp.drag_started() || resp.clicked() {
-            // grab whichever thumb is nearer to where the press landed
-            let w = match &lo {
-                Some(l) => (pos.x - to_x(**l)).abs() > (pos.x - to_x(*hi)).abs(),
-                None => true,
+    match resp.interact_pointer_pos() {
+        Some(pos) => {
+            // the thumb is chosen the moment the press lands and kept until you let go. waiting
+            // for egui's drag start moved the last drag's thumb to the pointer first, which then
+            // was the nearer one, so the first thumb you ever dragged was the only one you could
+            let held: Option<bool> = ui.data(|d| d.get_temp(drag_id));
+            let which_hi = match (held, &lo) {
+                (Some(w), _) => Some(w),
+                (None, None) => Some(true),
+                (None, Some(l)) => {
+                    let (dl, dh) = ((pos.x - to_x(**l)).abs(), (pos.x - to_x(*hi)).abs());
+                    if (dl - dh).abs() > 0.5 {
+                        Some(dl > dh)
+                    } else if (pos.x - to_x(*hi)).abs() >= 1.0 {
+                        // on top of each other: the way you pull decides, so they always come apart
+                        Some(pos.x > to_x(*hi))
+                    } else {
+                        None
+                    }
+                }
             };
-            ui.data_mut(|d| d.insert_temp(drag_id, w));
-            w
-        } else {
-            ui.data(|d| d.get_temp(drag_id)).unwrap_or(true)
-        };
-        let v = from_x(pos.x);
-        match (&mut lo, which_hi) {
-            (Some(l), false) => **l = v.min(*hi),
-            (Some(l), true) => *hi = v.max(**l),
-            (None, _) => *hi = v,
+            if let Some(w) = which_hi {
+                ui.data_mut(|d| d.insert_temp(drag_id, w));
+                let v = from_x(pos.x);
+                match (&mut lo, w) {
+                    (Some(l), false) => **l = v.min(*hi),
+                    (Some(l), true) => *hi = v.max(**l),
+                    (None, _) => *hi = v,
+                }
+                resp.mark_changed();
+            }
         }
-        resp.mark_changed();
+        None => ui.data_mut(|d| d.remove::<bool>(drag_id)),
     }
 
     let active = resp.is_pointer_button_down_on() || resp.dragged();

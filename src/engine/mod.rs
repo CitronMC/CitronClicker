@@ -18,8 +18,6 @@ pub struct EngineSignals {
     pub suspend_right: AtomicBool,
     pub panic: AtomicBool,
     pub mc_focused: AtomicBool,
-    /// the focused minecraft is bedrock (it reads the wheel as raw input)
-    pub mc_bedrock: AtomicBool,
     pub mc_running: AtomicBool,
     pub any_focused: AtomicBool,
     pub running: AtomicBool,
@@ -224,7 +222,6 @@ impl EngineHandle {
             suspend_right: AtomicBool::new(false),
             panic: AtomicBool::new(false),
             mc_focused: AtomicBool::new(false),
-            mc_bedrock: AtomicBool::new(false),
             mc_running: AtomicBool::new(false),
             any_focused: AtomicBool::new(false),
             running: AtomicBool::new(true),
@@ -906,7 +903,7 @@ fn wheel_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Opt
             && !os::cursor_visible();
         // the wheel is the clicker's while it runs: if the game saw it too, every notch would also
         // change the hotbar slot
-        os::set_wheel_block(active || disable, sig.mc_bedrock.load(Ordering::Relaxed));
+        os::set_wheel_block(active || disable);
 
         let delta = os::take_wheel();
         let now = Instant::now();
@@ -977,7 +974,7 @@ fn wheel_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Opt
     if let Some(left) = down {
         os::click_up(left);
     }
-    os::set_wheel_block(false, false);
+    os::set_wheel_block(false);
 }
 
 /// the game's movement keys as vks, forward, back, left, right: the running java minecraft's own
@@ -1323,7 +1320,6 @@ fn key_poll_loop(
         if last_focus.elapsed() >= Duration::from_millis(150) {
             let mc = os::is_minecraft_active();
             sig.mc_focused.store(mc, Ordering::Relaxed);
-            sig.mc_bedrock.store(mc && os::bedrock_active(), Ordering::Relaxed);
             let label = os::minecraft_label();
             sig.mc_running.store(label.is_some(), Ordering::Relaxed);
             if let Ok(mut l) = sig.mc_label.lock() {

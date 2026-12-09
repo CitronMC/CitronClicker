@@ -545,6 +545,9 @@ impl CitronApp {
     /// the scroll wheel clicker: notches become clicks, paid out at up to a max speed
     fn wheel_page(&mut self, ui: &mut Ui) {
         let accent = self.accent;
+        // bedrock 1.26 reads the wheel through GameInput, which nothing outside the game can hold
+        // back, so there the hotbar turns along with the clicks
+        let bedrock = self.engine.signals.mc_label.lock().is_ok_and(|l| l.lines().nth(1).is_some_and(|d| d.starts_with("Bedrock")));
         let w = &mut self.wheel;
 
         ui::card(ui, Vec2::new(20.0, 14.0), |ui| {
@@ -556,6 +559,9 @@ impl CitronApp {
                 12.0,
                 SUB,
             );
+            if bedrock {
+                wrapped(ui, "Bedrock still sees the wheel, so the hotbar turns too.", 12.0, ui::alpha(accent, 0.85));
+            }
             ui.add_space(6.0);
             ui::slider_row(ui, "Max speed", LABEL_W, &mut w.max_cps, 5.0..=60.0, 0, "cps", accent);
             ui::slider_row(ui, "Notches per click", LABEL_W, &mut w.per_click, 0.25..=4.0, 2, "", accent);
