@@ -1032,7 +1032,8 @@ fn keys_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Opti
             let c = lock_cfg(&cfg);
             (c.key_sounds, c.snaptap)
         };
-        let mc = sig.mc_focused.load(Ordering::Relaxed);
+        let mc = sig.mc_focused.load(Ordering::Relaxed)
+            || (os::test_input() && sig.any_focused.load(Ordering::Relaxed) && !os::foreground_is_self());
         let menu = os::cursor_visible();
 
         // snaptap: the binds are read again every few seconds, so a change in the game's controls

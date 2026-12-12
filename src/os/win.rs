@@ -57,6 +57,9 @@ const SNAP_MARK: usize = 0xC17C_5AB0;
 static KEY_TX: OnceLock<mpsc::SyncSender<super::KeyEvent>> = OnceLock::new();
 /// snaptap's pairs: bit 0 forward and back, bit 1 left and right. 0 while it's off
 static SNAP_PAIRS: AtomicU8 = AtomicU8::new(0);
+/// preview testing only: snaptap also takes keys another program types (not our own), so a test
+/// can drive it, and runs in any window
+static TEST_INPUT: AtomicBool = AtomicBool::new(false);
 /// snaptap's keys and what it did with them. only the hook thread and set_snaptap touch it, never
 /// for longer than a few instructions
 static SNAP: Mutex<super::snaptap::SnapState> = Mutex::new(super::snaptap::SnapState::new());
@@ -162,7 +165,9 @@ unsafe extern "system" fn ll_key_proc(code: i32, wparam: WPARAM, lparam: LPARAM)
             let _ = tx.try_send(super::KeyEvent { vk: k.vkCode as u16, down, from });
         }
         // snaptap only rewrites what your own fingers do
-        if k.flags & LLKHF_INJECTED == 0 && SNAP_PAIRS.load(Ordering::Relaxed) != 0 {
+        let yours = k.flags & LLKHF_INJECTED == 0
+            || (TEST_INPUT.load(Ordering::Relaxed) && from == super::KeyFrom::You);
+        if yours && SNAP_PAIRS.load(Ordering::Relaxed) != 0 {
             let ext = k.flags & LLKHF_EXTENDED != 0;
             if snap_key(k.vkCode as u16, down, k.scanCode as u16, ext) {
                 return 1;
@@ -232,6 +237,15 @@ pub fn key_events() -> Option<mpsc::Receiver<super::KeyEvent>> {
     let (tx, rx) = mpsc::sync_channel(512);
     KEY_TX.set(tx).ok()?;
     Some(rx)
+}
+
+/// preview testing: snaptap takes typed test input and works in any window
+pub fn set_test_input(on: bool) {
+    TEST_INPUT.store(on, Ordering::Relaxed);
+}
+
+pub fn test_input() -> bool {
+    TEST_INPUT.load(Ordering::Relaxed)
 }
 
 /// swallow (or pass on) the wheel from here on

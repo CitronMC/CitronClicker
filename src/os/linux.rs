@@ -427,3 +427,9 @@ pub fn mark_own_window() {}
 pub fn show_requested() -> bool {
     false
 }
+
+pub fn set_test_input(_on: bool) {}
+
+pub fn test_input() -> bool {
+    false
+}

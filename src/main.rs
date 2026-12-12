@@ -854,6 +854,11 @@ impl CitronApp {
             if args.iter().any(|a| a == "--wheel-anywhere") {
                 app.wheel.only_ingame = false;
             }
+            // snaptap in any window, taking keys a test program types
+            if args.iter().any(|a| a == "--snaptap-anywhere") {
+                os::set_test_input(true);
+                app.snaptap.avoid_gui = false;
+            }
         }
         if let Some(p) = arg("--bg") {
             app.background.kind = BgKind::Image;
