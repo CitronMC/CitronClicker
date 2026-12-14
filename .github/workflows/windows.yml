@@ -52,4 +52,6 @@ jobs:
             - **New look.** Clicker, Macros and Settings each get a tab, with accent colours and an optional background (grid, dots or your own image).
             - A mouse button can no longer be set as the panic key, and close to tray starts off on new installs.
 
-            Your settings carry over from v2. Download `citron_v2.exe` and run it. If you're on an older build with auto-update on, you'll get this one automatically.
+            Your settings carry over from v2.
+
+            Download `citron_v2.exe` and run it. If you're on an older build with auto-update on, you'll get this one automatically.
