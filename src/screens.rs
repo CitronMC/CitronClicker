@@ -1304,7 +1304,7 @@ impl CitronApp {
     fn about_links(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 2.0;
         for (art, name, detail, url) in [
-            (ui::Art::Github, "GitHub", "center2055/CitronClicker", "https://github.com/center2055/CitronClicker"),
+            (ui::Art::Github, "GitHub", "CitronMC/CitronClicker", "https://github.com/CitronMC/CitronClicker"),
             (ui::Art::Discord, "Discord", "Join the community", "https://discord.gg/f7JTg86r8A"),
             (ui::Art::Kofi, "Ko-fi", "Buy me a coffee", "https://ko-fi.com/center2055"),
         ] {
