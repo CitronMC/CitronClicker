@@ -41,7 +41,15 @@ jobs:
           body: |
             ## What's new in ${{ github.ref_name }}
 
-            - **Blockhit**, on its own tab. After each hit it taps right click so the sword blocks between attacks, then releases before the next one. The delay, how long it blocks, and how often it happens are all adjustable, and it has its own hotkey.
-            - **Trigger** button per clicker. Bind it to a side button and the clicker fires while you hold that instead of your left mouse button, so you can still break blocks normally without turning the clicker off.
+            Citron v3 is a new design and a new tab: **Macros**.
 
-            Download `citron_v2.exe` and run it. If you're on an older build with auto-update on, you'll get this one automatically.
+            - **Macros.** Bind a key and Citron switches hotbar slots, attacks and uses items for you. It comes with Stun Slam, Shield Breaker, Shield Drain, Breach Swap and Spear Lunge for combat, and Elytra Swap, Rocket Boost, Pearl and Wind Charge for moving around. They're examples: change any step, and Reset puts one back the way it shipped.
+            - **Your own macros.** Build them from steps (switch slot, attack, use, press a key, wait for a random time in a range, a burst of attacks) or write them as a short script.
+            - **Hotbar import.** Bring your hotbar keys over from your Java or Bedrock controls.
+            - **Blockhit** now lives in Macros, next to the others.
+            - **Priming** for the right clicker: hold right click and double-click left to turn it on or off.
+            - **Keyboard sounds.** Seven mechanical keyboards that play while you type in Minecraft.
+            - **New look.** Clicker, Macros and Settings each get a tab, with accent colours and an optional background (grid, dots or your own image).
+            - A mouse button can no longer be set as the panic key, and close to tray starts off on new installs.
+
+            Your settings carry over from v2. Download `citron_v2.exe` and run it. If you're on an older build with auto-update on, you'll get this one automatically.

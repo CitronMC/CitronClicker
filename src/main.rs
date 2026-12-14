@@ -132,10 +132,8 @@ mod bind_tests {
 mod config_tests {
     use super::*;
 
-    /// builds that had the scroll clicker and snaptap saved them in the config. those settings
-    /// must still load, with the rest of them kept, not fall back to defaults.
-    #[test]
-    fn settings_from_before_the_removal_still_load() {
+    /// settings with every part set away from its default, the parts 2.5.0 didn't have aside
+    fn sample() -> Config {
         let clicker = |enabled, cps: f32, hotkey: &str| Clicker {
             enabled,
             min_cps: cps - 3.0,
@@ -153,7 +151,7 @@ mod config_tests {
             trigger: "Default".into(),
             priming: false,
         };
-        let cfg = Config {
+        Config {
             left: clicker(true, 16.0, "V"),
             right: clicker(false, 10.0, "None"),
             right_hold: true,
@@ -174,9 +172,16 @@ mod config_tests {
             macros: Vec::new(),
             hotbar: macros::default_hotbar(),
             background: Background::default(),
-            win_size: Some([900.0, 640.0]),
+            win_size: None,
             key_sounds: KeySounds::default(),
-        };
+        }
+    }
+
+    /// builds that had the scroll clicker and snaptap saved them in the config. those settings
+    /// must still load, with the rest of them kept, not fall back to defaults.
+    #[test]
+    fn settings_from_before_the_removal_still_load() {
+        let cfg = sample();
         let now = ron::to_string(&cfg).unwrap();
         let old = format!(
             "{},wheel:(enabled:true,click:ByDirection,down_attacks:true,max_cps:30.0,per_click:1.0,direction:Both,\
@@ -186,6 +191,19 @@ mod config_tests {
         );
         let back: Config = ron::from_str(&old).unwrap();
         assert!(back == cfg, "the old sections changed the rest of the settings");
+    }
+
+    /// v2.5.0 auto-updates straight to v3, so its settings (no macros, hotbar, background, window
+    /// size, keyboard sounds or priming yet) must load as they are, not fall back to defaults
+    #[test]
+    fn settings_from_2_5_0_still_load() {
+        let cfg = sample();
+        let now = ron::to_string(&cfg).unwrap();
+        let cut = now.find(",macros:").expect("macros come after the 2.5.0 settings");
+        let old = format!("{})", &now[..cut]).replace(",priming:false", "");
+        assert!(!old.contains("priming") && !old.contains("key_sounds"), "{old}");
+        let back: Config = ron::from_str(&old).unwrap();
+        assert!(back == cfg, "2.5.0 settings didn't come through: {old}");
     }
 }
 
