@@ -272,15 +272,9 @@ pub fn button_down(is_left: bool) -> bool {
     physical_button_held(is_left)
 }
 
-// the wheel isn't read on linux: the scroll clicker has nothing to count
-pub fn set_wheel_block(_block: bool) {}
-// snaptap and keyboard sounds need a keyboard hook; on linux there's none yet
-pub fn set_snaptap(_pairs: u8, _keys: [u16; 4]) {}
+// keyboard sounds need a keyboard hook; on linux there's none yet
 pub fn key_events() -> Option<std::sync::mpsc::Receiver<super::KeyEvent>> {
     None
-}
-pub fn take_wheel() -> i32 {
-    0
 }
 pub fn minecraft_label() -> Option<String> {
     None
@@ -425,11 +419,5 @@ pub fn focus_existing_window() {}
 pub fn mark_own_window() {}
 
 pub fn show_requested() -> bool {
-    false
-}
-
-pub fn set_test_input(_on: bool) {}
-
-pub fn test_input() -> bool {
     false
 }

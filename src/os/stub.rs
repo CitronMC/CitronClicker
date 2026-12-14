@@ -23,10 +23,6 @@ pub fn release_many(_vks: &[i32]) {}
 pub fn button_down(_is_left: bool) -> bool {
     false
 }
-pub fn set_wheel_block(_block: bool) {}
-pub fn take_wheel() -> i32 {
-    0
-}
 pub fn minecraft_label() -> Option<String> {
     None
 }
@@ -57,7 +53,6 @@ pub fn foreground_is_self() -> bool {
 pub fn set_screen_capture_excluded(_excluded: bool) {}
 pub fn set_taskbar_hidden(_hidden: bool) {}
 pub fn set_capture(_left: bool, _right: bool) {}
-pub fn set_snaptap(_pairs: u8, _keys: [u16; 4]) {}
 pub fn key_events() -> Option<std::sync::mpsc::Receiver<super::KeyEvent>> {
     None
 }
@@ -65,11 +60,5 @@ pub fn key_events() -> Option<std::sync::mpsc::Receiver<super::KeyEvent>> {
 pub fn mark_own_window() {}
 
 pub fn show_requested() -> bool {
-    false
-}
-
-pub fn set_test_input(_on: bool) {}
-
-pub fn test_input() -> bool {
     false
 }

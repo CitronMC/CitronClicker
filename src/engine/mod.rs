@@ -4,7 +4,6 @@ pub mod timing;
 
 use crate::os;
 use eframe::egui;
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -27,8 +26,8 @@ pub struct EngineSignals {
     pub left_click_seq: AtomicU64,
     /// set while a rebind is armed: pauses the engine so the bound key doesn't also toggle or click
     pub capturing: AtomicBool,
-    /// a macro is running its steps: the clickers, blockhit and the wheel stand aside so none of
-    /// their clicks land between a macro's slot switch and its hit
+    /// a macro is running its steps: the clickers and blockhit stand aside so none of their clicks
+    /// land between a macro's slot switch and its hit
     pub macro_active: AtomicBool,
     /// the clicker threads have a button of their own down right now
     pub left_clicking: AtomicBool,
@@ -86,25 +85,6 @@ pub struct KeySoundsSnap {
     pub macro_keys: bool,
 }
 
-/// which opposite movement keys snaptap looks after
-#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum SnapKeys {
-    #[default]
-    Both,
-    ForwardBack,
-    LeftRight,
-}
-
-/// snaptap: of two opposite movement keys held at once, the one pressed last wins
-#[derive(Clone, Copy, PartialEq)]
-pub struct SnapTapSnap {
-    pub enabled: bool,
-    pub keys: SnapKeys,
-    /// let the keys be while a menu or chat is open
-    pub avoid_gui: bool,
-    pub hotkey_vk: i32,
-}
-
 /// blockhit: after a left attack, tap right click so the sword blocks for a moment. delays are ms.
 #[derive(Clone, PartialEq)]
 pub struct BlockHitSnap {
@@ -142,42 +122,6 @@ pub struct MacroSnap {
     pub steps: Vec<MacroStep>,
 }
 
-/// what a wheel notch turns into
-#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum WheelClick {
-    #[default]
-    Attack,
-    Use,
-    /// one direction attacks, the other uses
-    ByDirection,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum WheelDir {
-    #[default]
-    Both,
-    Down,
-    Up,
-}
-
-/// scroll wheel clicker: every notch of the wheel owes a click, paid out at up to max_cps
-#[derive(Clone, PartialEq)]
-pub struct WheelSnap {
-    pub enabled: bool,
-    pub click: WheelClick,
-    /// by direction: scrolling down attacks and up uses (or the other way round)
-    pub down_attacks: bool,
-    pub max_cps: f32,
-    /// notches per click, 0.25 (four clicks a notch) to 4 (a click every four notches)
-    pub per_click: f32,
-    pub direction: WheelDir,
-    pub only_ingame: bool,
-    pub avoid_gui: bool,
-    /// keep swallowing the wheel in game even while the clicker is off
-    pub disabler: bool,
-    pub hotkey_vk: i32,
-}
-
 #[derive(Clone, PartialEq)]
 pub struct EngineConfig {
     pub left: ClickerSnap,
@@ -185,19 +129,15 @@ pub struct EngineConfig {
     pub panic_vk: i32,
     pub taskbar_vk: i32,
     pub blockhit: BlockHitSnap,
-    pub wheel: WheelSnap,
     pub macros: Vec<MacroSnap>,
     pub audio: AudioConfig,
     pub key_sounds: KeySoundsSnap,
-    pub snaptap: SnapTapSnap,
 }
 
 pub enum ToggleReq {
     Left,
     Right,
     BlockHit,
-    Wheel,
-    SnapTap,
 }
 
 pub struct EngineHandle {
@@ -263,12 +203,6 @@ impl EngineHandle {
             let s = signals.clone();
             let c = config.clone();
             joins.push(thread::spawn(move || macro_loop(s, c)));
-        }
-        {
-            let s = signals.clone();
-            let c = config.clone();
-            let a = audio.clone();
-            joins.push(thread::spawn(move || wheel_loop(s, c, a)));
         }
         {
             let s = signals.clone();
@@ -863,135 +797,6 @@ fn run_macro(steps: &[MacroStep], sig: &EngineSignals, rng: &mut Rng) {
     sig.macro_active.store(false, Ordering::Relaxed);
 }
 
-// scroll wheel clicker: a notch of the wheel owes a click (or a fraction or several, per
-// "notches per click"), paid out no faster than max cps. owed clicks are forgotten when the wheel
-// turns the other way or sits still for 300 ms, so a flick never keeps clicking on its own. the
-// hook can swallow the wheel at the same time so the game never sees it change the hotbar slot.
-fn wheel_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Option<crate::audio::AudioHandle>) {
-    let mut rng = Rng::seeded(0x5C70);
-    let mut acc: i32 = 0; // wheel units toward the next click, signed by direction
-    let mut owed: u32 = 0;
-    let mut owed_left = true;
-    let mut last_notch = Instant::now();
-    let mut next_ok = Instant::now();
-    let mut down: Option<bool> = None; // a press of ours held right now, by button
-    let mut release_at = Instant::now();
-
-    while sig.running.load(Ordering::Relaxed) {
-        let (w, audio_cfg) = {
-            let c = lock_cfg(&cfg);
-            (c.wheel.clone(), c.audio)
-        };
-        let focus_ok = if w.only_ingame {
-            sig.mc_focused.load(Ordering::Relaxed)
-        } else {
-            sig.any_focused.load(Ordering::Relaxed)
-        };
-        // in a menu the wheel is the game's again, scroll clicker or disabler alike
-        let in_play = !(w.avoid_gui && w.only_ingame && os::cursor_visible());
-        let base = !sig.panic.load(Ordering::Relaxed)
-            && !sig.capturing.load(Ordering::Relaxed)
-            && !os::foreground_is_self()
-            && focus_ok
-            && in_play;
-        let active = w.enabled && base && !sig.macro_active.load(Ordering::Relaxed);
-        // the disabler only ever takes the wheel away from the game itself, never from other apps
-        let disable = w.disabler
-            && !sig.panic.load(Ordering::Relaxed)
-            && !sig.capturing.load(Ordering::Relaxed)
-            && sig.mc_focused.load(Ordering::Relaxed)
-            && !os::cursor_visible();
-        // the wheel is the clicker's while it runs: if the game saw it too, every notch would also
-        // change the hotbar slot
-        os::set_wheel_block(active || disable);
-
-        let delta = os::take_wheel();
-        let now = Instant::now();
-        if let Some(left) = down {
-            if now >= release_at {
-                os::click_up(left);
-                if audio_cfg.separate {
-                    play_release(&audio, audio_cfg);
-                }
-                down = None;
-            }
-        }
-        if !active {
-            acc = 0;
-            owed = 0;
-            thread::sleep(Duration::from_millis(8));
-            continue;
-        }
-        if delta != 0 {
-            let wanted = match w.direction {
-                WheelDir::Both => true,
-                WheelDir::Down => delta < 0,
-                WheelDir::Up => delta > 0,
-            };
-            if wanted {
-                if acc != 0 && (acc > 0) != (delta > 0) {
-                    acc = 0; // turned the other way: start over
-                    owed = 0;
-                }
-                acc += delta;
-                let per = (w.per_click.clamp(0.25, 4.0) * 120.0).round() as i32;
-                let n = acc.abs() / per;
-                if n > 0 {
-                    acc -= n * per * acc.signum();
-                    let left = match w.click {
-                        WheelClick::Attack => true,
-                        WheelClick::Use => false,
-                        WheelClick::ByDirection => (delta < 0) == w.down_attacks,
-                    };
-                    if owed > 0 && left != owed_left {
-                        owed = 0;
-                    }
-                    owed_left = left;
-                    // a quick spin can't bank more than a moment's worth of clicks
-                    let cap = 3.max(2 * (120.0 / w.per_click.max(0.25)).ceil() as u32);
-                    owed = (owed + n as u32).min(cap);
-                }
-                last_notch = now;
-            }
-        }
-        if owed > 0 && now.duration_since(last_notch) > Duration::from_millis(300) {
-            owed = 0;
-            acc = 0;
-        }
-        if owed > 0 && down.is_none() && now >= next_ok {
-            os::click_down(owed_left);
-            if owed_left {
-                sig.left_click_seq.fetch_add(1, Ordering::Relaxed);
-            }
-            play_click(&audio, audio_cfg);
-            down = Some(owed_left);
-            release_at = now + dur_ms(rng.range(6, 14) as f64);
-            next_ok = now + dur_ms(1000.0 / w.max_cps.clamp(1.0, 60.0) as f64);
-            owed -= 1;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    if let Some(left) = down {
-        os::click_up(left);
-    }
-    os::set_wheel_block(false);
-}
-
-/// the game's movement keys as vks, forward, back, left, right: the running java minecraft's own
-/// binds when its options.txt says, else wasd
-fn movement_vks() -> [u16; 4] {
-    let mut keys = [0x57, 0x53, 0x41, 0x44];
-    let binds = os::running_java().and_then(|j| crate::macros::movement_from_options(&j.game_dir.join("options.txt")));
-    for (i, k) in binds.into_iter().flatten().enumerate() {
-        let vk = k.as_deref().map(vk_from_name).unwrap_or(0);
-        // keyboard keys only: snaptap can't stand between two mouse buttons
-        if vk > 0x06 && vk < 0x100 {
-            keys[i] = vk as u16;
-        }
-    }
-    keys
-}
-
 /// which recording a key gets: the spacebar its own, the long keys theirs (as citron java has it)
 fn key_size(vk: u16) -> usize {
     match vk {
@@ -1018,60 +823,23 @@ struct KeyState {
     tapped: [Option<Instant>; 256],
 }
 
-/// keyboard sounds and snaptap: both read the keyboard hook. snaptap is switched on in the hook
-/// only while the game has the keys (and not in a menu, if asked), so it never changes typing
-/// anywhere else.
+/// keyboard sounds: every key the keyboard hook sees, played as citron java plays them
 fn keys_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Option<crate::audio::AudioHandle>) {
-    let rx = os::key_events();
+    let Some(rx) = os::key_events() else { return };
     let mut ks = KeyState { down: [false; 256], down_at: [None; 256], tapped: [None; 256] };
-    let mut snap_live: (u8, [u16; 4]) = (0, [0; 4]);
-    let mut move_keys = [0x57u16, 0x53, 0x41, 0x44];
-    let mut keys_read: Option<Instant> = None;
     while sig.running.load(Ordering::Relaxed) {
-        let (sounds, st) = {
-            let c = lock_cfg(&cfg);
-            (c.key_sounds, c.snaptap)
-        };
-        let mc = sig.mc_focused.load(Ordering::Relaxed)
-            || (os::test_input() && sig.any_focused.load(Ordering::Relaxed) && !os::foreground_is_self());
-        let menu = os::cursor_visible();
-
-        // snaptap: the binds are read again every few seconds, so a change in the game's controls
-        // reaches it without a restart
-        if st.enabled && mc && keys_read.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
-            move_keys = movement_vks();
-            keys_read = Some(Instant::now());
-        }
-        let live = st.enabled
-            && mc
-            && !(st.avoid_gui && menu)
-            && !sig.panic.load(Ordering::Relaxed)
-            && !sig.capturing.load(Ordering::Relaxed);
-        let pairs = match st.keys {
-            SnapKeys::Both => 0b11,
-            SnapKeys::ForwardBack => 0b01,
-            SnapKeys::LeftRight => 0b10,
-        };
-        let want = if live { (pairs, move_keys) } else { (0, move_keys) };
-        if want.0 != snap_live.0 || (want.0 != 0 && want.1 != snap_live.1) {
-            os::set_snaptap(want.0, want.1);
-            snap_live = want;
-        }
-
-        let Some(rx) = rx.as_ref() else {
-            thread::sleep(Duration::from_millis(20));
-            continue;
-        };
-        let first = match rx.recv_timeout(Duration::from_millis(10)) {
+        let first = match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(ev) => ev,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        let sounds = lock_cfg(&cfg).key_sounds;
+        let mc = sig.mc_focused.load(Ordering::Relaxed);
+        let menu = os::cursor_visible();
         for ev in std::iter::once(first).chain(rx.try_iter()) {
             key_sound(ev, &sounds, mc, menu, &mut ks, &audio);
         }
     }
-    os::set_snaptap(0, [0; 4]);
 }
 
 /// one key's sound, as citron java plays them: a held key repeating makes no sound, a release
@@ -1079,7 +847,7 @@ fn keys_loop(sig: Arc<EngineSignals>, cfg: Arc<Mutex<EngineConfig>>, audio: Opti
 /// finger keeps it down, however fast its release really followed
 fn key_sound(ev: os::KeyEvent, s: &KeySoundsSnap, mc: bool, menu: bool, ks: &mut KeyState, audio: &Option<crate::audio::AudioHandle>) {
     let vk = ev.vk as usize;
-    if vk == 0 || vk >= 256 || ev.from == os::KeyFrom::SnapTap {
+    if vk == 0 || vk >= 256 {
         return;
     }
     let now = Instant::now();
@@ -1191,8 +959,6 @@ fn key_poll_loop(
     let mut panic_was = true;
     let mut taskbar_was = true;
     let mut blockhit_was = true;
-    let mut wheel_was = true;
-    let mut snap_was = true;
     let mut prime_lmb_was = true; // physical left, for press edges
     let mut prime = PrimeGesture { first: None };
     let mut last_focus = Instant::now()
@@ -1208,8 +974,6 @@ fn key_poll_loop(
             panic_was = true;
             taskbar_was = true;
             blockhit_was = true;
-            wheel_was = true;
-            snap_was = true;
             prime_lmb_was = true;
             prime.reset();
             sig.suspend_left.store(false, Ordering::Relaxed);
@@ -1254,16 +1018,6 @@ fn key_poll_loop(
         edge(snap.blockhit.hotkey_vk, &mut blockhit_was, || {
             lock_cfg(&cfg).blockhit.enabled ^= true;
             let _ = tx.send(ToggleReq::BlockHit);
-            ctx.request_repaint();
-        });
-        edge(snap.wheel.hotkey_vk, &mut wheel_was, || {
-            lock_cfg(&cfg).wheel.enabled ^= true;
-            let _ = tx.send(ToggleReq::Wheel);
-            ctx.request_repaint();
-        });
-        edge(snap.snaptap.hotkey_vk, &mut snap_was, || {
-            lock_cfg(&cfg).snaptap.enabled ^= true;
-            let _ = tx.send(ToggleReq::SnapTap);
             ctx.request_repaint();
         });
 

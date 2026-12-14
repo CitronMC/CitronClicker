@@ -441,15 +441,14 @@ impl CitronApp {
 
         ui.horizontal(|ui| {
             ui.set_height(36.0);
-            let pages = [ClickerPage::Left, ClickerPage::Right, ClickerPage::Wheel];
+            let pages = [ClickerPage::Left, ClickerPage::Right];
             let mut sel = pages.iter().position(|p| *p == self.page).unwrap_or(0);
-            if ui::segmented(ui, "clicker_side", &["Left click", "Right click", "Scroll wheel"], &mut sel) {
+            if ui::segmented(ui, "clicker_side", &["Left click", "Right click"], &mut sel) {
                 self.page = pages[sel];
             }
             let (enabled, hotkey, target) = match self.page {
                 ClickerPage::Left => (&mut self.left.enabled, &self.left.hotkey, RebindTarget::Clicker { is_left: true, slot: BindSlot::Hotkey }),
                 ClickerPage::Right => (&mut self.right.enabled, &self.right.hotkey, RebindTarget::Clicker { is_left: false, slot: BindSlot::Hotkey }),
-                ClickerPage::Wheel => (&mut self.wheel.enabled, &self.wheel.hotkey, RebindTarget::Wheel),
             };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui::toggle(ui, enabled, accent);
@@ -461,13 +460,6 @@ impl CitronApp {
             });
         });
 
-        if self.page == ClickerPage::Wheel {
-            self.wheel_page(ui);
-            if let Some(t) = arm {
-                self.arm(&ctx, t);
-            }
-            return;
-        }
         let is_left = self.page == ClickerPage::Left;
         let ck = if is_left { &mut self.left } else { &mut self.right };
 
@@ -559,94 +551,6 @@ impl CitronApp {
         }
     }
 
-    /// the scroll wheel clicker: notches become clicks, paid out at up to a max speed
-    fn wheel_page(&mut self, ui: &mut Ui) {
-        let accent = self.accent;
-        // bedrock 1.26 reads the wheel through GameInput, which nothing outside the game can hold
-        // back, so there the hotbar turns along with the clicks
-        let bedrock = self.engine.signals.mc_label.lock().is_ok_and(|l| l.lines().nth(1).is_some_and(|d| d.starts_with("Bedrock")));
-        let w = &mut self.wheel;
-
-        ui::card(ui, Vec2::new(20.0, 14.0), |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new("Scroll to click").font(ui::title_sb(15.0)).color(TEXT));
-            wrapped(
-                ui,
-                "Every notch of your scroll wheel becomes a click.",
-                12.0,
-                SUB,
-            );
-            if bedrock {
-                wrapped(ui, "Bedrock still sees the wheel, so the hotbar turns too.", 12.0, ui::alpha(accent, 0.85));
-            }
-            ui.add_space(6.0);
-            ui::slider_row(ui, "Max speed", LABEL_W, &mut w.max_cps, 5.0..=60.0, 0, "cps", accent);
-            ui::slider_row(ui, "Notches per click", LABEL_W, &mut w.per_click, 0.25..=4.0, 2, "", accent);
-            if w.per_click < 1.0 {
-                sub(ui, &format!("One notch is {} clicks", (1.0 / w.per_click.max(0.25)).round() as i32));
-            } else if w.per_click > 1.0 {
-                sub(ui, &format!("A click every {:.2} notches", w.per_click));
-            }
-        });
-
-        ui::card(ui, Vec2::new(20.0, 2.0), |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let kinds = [engine::WheelClick::Attack, engine::WheelClick::Use, engine::WheelClick::ByDirection];
-            ui.horizontal(|ui| {
-                ui.set_height(48.0);
-                ui::row_label(ui, "Click", LABEL_W);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut sel = kinds.iter().position(|k| *k == w.click).unwrap_or(0);
-                    if ui::segmented(ui, "wheel_click", &["Attack", "Use", "By direction"], &mut sel) {
-                        w.click = kinds[sel];
-                    }
-                });
-            });
-            if w.click == engine::WheelClick::ByDirection {
-                ui::hairline(ui);
-                ui.horizontal(|ui| {
-                    ui.set_height(48.0);
-                    ui::row_label(ui, "Scrolling down", LABEL_W);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut sel = usize::from(!w.down_attacks);
-                        if ui::segmented(ui, "wheel_down", &["Attacks", "Uses"], &mut sel) {
-                            w.down_attacks = sel == 0;
-                        }
-                        sub(ui, "and up does the other");
-                    });
-                });
-            }
-            ui::hairline(ui);
-            let dirs = [engine::WheelDir::Both, engine::WheelDir::Down, engine::WheelDir::Up];
-            ui.horizontal(|ui| {
-                ui.set_height(48.0);
-                ui::row_label(ui, "Direction", LABEL_W);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut sel = dirs.iter().position(|d| *d == w.direction).unwrap_or(0);
-                    if ui::segmented(ui, "wheel_dir", &["Both ways", "Down only", "Up only"], &mut sel) {
-                        w.direction = dirs[sel];
-                    }
-                });
-            });
-        });
-
-        ui::card(ui, Vec2::new(16.0, 6.0), |ui| {
-            ui.columns(2, |c| {
-                for col in c.iter_mut() {
-                    col.spacing_mut().item_spacing.y = 0.0;
-                }
-                ui::checkbox(&mut c[0], &mut w.only_ingame, "Only in Minecraft", "", accent)
-                    .on_hover_text("Only clicks while Minecraft is the active window");
-                ui::checkbox(&mut c[1], &mut w.avoid_gui, "Pause in menus", "", accent)
-                    .on_hover_text("The wheel is the game's again while an inventory, chest or menu is open");
-                ui::checkbox(&mut c[0], &mut w.disabler, "Block the wheel when off", "", accent).on_hover_text(
-                    "While the scroll clicker runs, the wheel never reaches the game, so it can't change your hotbar slot. \
-                     This keeps it away from the game even while the clicker is off: a wheel disabler",
-                );
-            });
-        });
-    }
-
     // ---------------------------------------------------------------------------------- macros
 
     pub(crate) fn macros_screen(&mut self, ui: &mut Ui) {
@@ -664,12 +568,6 @@ impl CitronApp {
                             let sel = self.macro_sel == MacroSel::BlockHit;
                             if ui::list_row(ui, "Blockhit", self.blockhit.enabled, sel, bound(&self.blockhit.hotkey), accent).clicked() {
                                 self.macro_sel = MacroSel::BlockHit;
-                            }
-                        }
-                        if group == Group::Movement {
-                            let sel = self.macro_sel == MacroSel::SnapTap;
-                            if ui::list_row(ui, "SnapTap", self.snaptap.enabled, sel, bound(&self.snaptap.hotkey), accent).clicked() {
-                                self.macro_sel = MacroSel::SnapTap;
                             }
                         }
                         for i in 0..self.macros.len() {
@@ -703,7 +601,6 @@ impl CitronApp {
                                 ui.set_width(ui.available_width() - 6.0);
                                 match self.macro_sel {
                                     MacroSel::BlockHit => self.blockhit_detail(ui),
-                                    MacroSel::SnapTap => self.snaptap_detail(ui),
                                     MacroSel::Preset(i) => self.macro_detail(ui, i),
                                 }
                             });
@@ -750,48 +647,6 @@ impl CitronApp {
         ui::checkbox(ui, &mut b.only_ingame, "Only in Minecraft", "", accent);
         if arm {
             self.arm(&ctx, RebindTarget::BlockHit);
-        }
-    }
-
-    fn snaptap_detail(&mut self, ui: &mut Ui) {
-        let accent = self.accent;
-        let ctx = ui.ctx().clone();
-        let listening = self.rebind == Some(RebindTarget::SnapTap);
-        let t = &mut self.snaptap;
-        let arm = detail_header(
-            ui,
-            "SnapTap",
-            "Hold two opposite movement keys and the one you pressed last wins. Let go of it and the other one takes over again.",
-            &t.hotkey,
-            listening,
-            &mut t.enabled,
-            accent,
-        );
-        ui.add_space(14.0);
-        egui::Frame::default()
-            .fill(PANEL)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(14, 2))
-            .show(ui, |ui| {
-                let keys = [engine::SnapKeys::Both, engine::SnapKeys::ForwardBack, engine::SnapKeys::LeftRight];
-                ui.horizontal(|ui| {
-                    ui.set_height(48.0);
-                    ui::row_label(ui, "Keys", 104.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut sel = keys.iter().position(|k| *k == t.keys).unwrap_or(0);
-                        if ui::segmented(ui, "snap_keys", &["Both pairs", "Forward & back", "Left & right"], &mut sel) {
-                            t.keys = keys[sel];
-                        }
-                    });
-                });
-            });
-        ui.add_space(6.0);
-        ui::checkbox(ui, &mut t.avoid_gui, "Pause in menus", "", accent)
-            .on_hover_text("Chat, inventories and menus get your keys exactly as you press them");
-        ui.add_space(4.0);
-        sub(ui, "Only in Minecraft. It uses the movement keys from the running game's controls, or W A S D.");
-        if arm {
-            self.arm(&ctx, RebindTarget::SnapTap);
         }
     }
 

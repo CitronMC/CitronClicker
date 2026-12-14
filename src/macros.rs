@@ -643,28 +643,6 @@ pub fn hotbar_from_options(path: &std::path::Path) -> Option<[Option<String>; 9]
     any.then_some(out)
 }
 
-/// the movement keys from minecraft's options.txt, forward, back, left, right
-/// (`key_key.forward:key.keyboard.w`). a key we can't name stays None.
-pub fn movement_from_options(path: &std::path::Path) -> Option<[Option<String>; 4]> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut out: [Option<String>; 4] = Default::default();
-    let mut any = false;
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("key_key.") else { continue };
-        let Some((name, key)) = rest.split_once(':') else { continue };
-        let i = match name.trim() {
-            "forward" => 0,
-            "back" => 1,
-            "left" => 2,
-            "right" => 3,
-            _ => continue,
-        };
-        out[i] = key_from_mc(key.trim());
-        any = true;
-    }
-    any.then_some(out)
-}
-
 /// bedrock's options.txt (`keyboard_type_0_key.hotbar.1:49`): windows virtual-key codes, mouse
 /// buttons as small negatives
 pub fn hotbar_from_bedrock(path: &std::path::Path) -> Option<[Option<String>; 9]> {
@@ -878,22 +856,6 @@ mod tests {
         assert_eq!(hb[3].as_deref(), Some("F2"));
         assert_eq!(hb[4], None, "a key we can't press stays unset");
         assert_eq!(hb[8], None, "missing lines stay unset");
-    }
-
-    #[test]
-    fn reads_movement_keys_from_options() {
-        let dir = std::env::temp_dir().join(format!("citron-move-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("options.txt");
-        std::fs::write(
-            &p,
-            "key_key.forward:key.keyboard.e\nkey_key.back:key.keyboard.d\nkey_key.left:key.keyboard.s\n\
-             key_key.right:key.keyboard.f\nkey_key.jump:key.keyboard.space\n",
-        )
-        .unwrap();
-        let keys = movement_from_options(&p).unwrap();
-        assert_eq!(keys, [Some("E".into()), Some("D".into()), Some("S".into()), Some("F".into())]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

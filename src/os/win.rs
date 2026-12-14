@@ -3,7 +3,7 @@
 
 use std::ptr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::OnceLock;
 use std::thread;
@@ -29,10 +29,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, CallNextHookEx, DispatchMessageW, EnumWindows,
     GetClassNameW, GetPropW, InternalGetWindowText, SetPropW, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-    LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXSMICON, SW_RESTORE,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, KBDLLHOOKSTRUCT,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXSMICON, SW_RESTORE,
     SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_QUIT,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -44,62 +44,11 @@ static PHYS_LMB: AtomicBool = AtomicBool::new(false);
 static PHYS_RMB: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SEND_LOCK: Mutex<()> = Mutex::new(());
-/// wheel units turned since the engine last looked (120 per notch on most mice, away = positive)
-static WHEEL_ACC: AtomicI32 = AtomicI32::new(0);
-/// while set, wheel events stop at the hook and never reach the game
-static WHEEL_BLOCK: AtomicBool = AtomicBool::new(false);
 /// what citron puts in the extra info of the keys it presses, so the keyboard hook can tell its
 /// own presses from yours
 const CITRON_MARK: usize = 0xC17C_11C4;
-/// the same for the presses snaptap makes when it lets a held key go or presses it again
-const SNAP_MARK: usize = 0xC17C_5AB0;
 /// where the keyboard hook sends what it sees (keyboard sounds read it)
 static KEY_TX: OnceLock<mpsc::SyncSender<super::KeyEvent>> = OnceLock::new();
-/// snaptap's pairs: bit 0 forward and back, bit 1 left and right. 0 while it's off
-static SNAP_PAIRS: AtomicU8 = AtomicU8::new(0);
-/// preview testing only: snaptap also takes keys another program types (not our own), so a test
-/// can drive it, and runs in any window
-static TEST_INPUT: AtomicBool = AtomicBool::new(false);
-/// snaptap's keys and what it did with them. only the hook thread and set_snaptap touch it, never
-/// for longer than a few instructions
-static SNAP: Mutex<super::snaptap::SnapState> = Mutex::new(super::snaptap::SnapState::new());
-
-/// input the hooks want sent. a hook must never call SendInput itself: the injected event has to
-/// pass the same hooks, and once that wait hung the hook thread and every other program's
-/// SendInput with it, for good. so the hooks hand it to the injector thread and return at once.
-enum Inject {
-    Key((u16, bool), bool),
-}
-static INJECT_TX: OnceLock<mpsc::SyncSender<Inject>> = OnceLock::new();
-
-/// queue input for the injector thread. never waits: a full queue drops it
-fn inject(what: Inject) {
-    if let Some(tx) = INJECT_TX.get() {
-        let _ = tx.try_send(what);
-    }
-}
-
-/// the injector thread, started once with the first hook. it sends what the hooks queued, right
-/// away and ahead of the click threads
-fn start_injector() {
-    if INJECT_TX.get().is_some() {
-        return;
-    }
-    let (tx, rx) = mpsc::sync_channel::<Inject>(256);
-    if INJECT_TX.set(tx).is_err() {
-        return;
-    }
-    thread::spawn(move || {
-        unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        }
-        while let Ok(what) = rx.recv() {
-            match what {
-                Inject::Key(sc, up) => snap_send(sc, up),
-            }
-        }
-    });
-}
 
 pub fn begin_timer_period() {
     // 1ms timer res so sleep(1) is tight enough to only spin the last ~2ms of a cycle
@@ -119,25 +68,11 @@ pub fn small_icon_px() -> u32 {
 }
 
 /// low-level mouse hook. runs on the pump thread, must never block/alloc/panic. only physical
-/// (non-injected) events touch the flags so our own clicks don't feed back. the wheel is counted
-/// here too, and swallowed (a nonzero return ends the hook chain) while the engine asks for it.
+/// (non-injected) events touch the flags so our own clicks don't feed back.
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if wparam as u32 == WM_MOUSEWHEEL {
-            // the wheel counts whoever turned it: mouse software (smooth scrolling, remapped
-            // buttons) sends its wheel as injected input, which would otherwise slip past the
-            // clicker and the block and change the hotbar slot.
-            // the high word is a signed delta: +120 per notch away, -120 toward you
-            let delta = (info.mouseData >> 16) as u16 as i16 as i32;
-            WHEEL_ACC.fetch_add(delta, Ordering::Relaxed);
-            if WHEEL_BLOCK.load(Ordering::Relaxed) {
-                // swallowing it keeps the window's wheel message from java. bedrock 1.26 reads the
-                // wheel through GameInput, which no hook reaches and which ignores input sent by
-                // other programs, so there nothing from outside the game can keep it
-                return 1;
-            }
-        } else if info.flags & LLMHF_INJECTED == 0 {
+        if info.flags & LLMHF_INJECTED == 0 {
             match wparam as u32 {
                 WM_LBUTTONDOWN => PHYS_LMB.store(true, Ordering::Relaxed),
                 WM_LBUTTONUP => PHYS_LMB.store(false, Ordering::Relaxed),
@@ -151,85 +86,17 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 /// low-level keyboard hook, on the same pump thread as the mouse one. tells keyboard sounds about
-/// every key, and runs snaptap, which can swallow a key and press or lift its opposite.
+/// every key and never holds one back.
 unsafe extern "system" fn ll_key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let k = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let from = match k.dwExtraInfo {
-            CITRON_MARK => super::KeyFrom::Citron,
-            SNAP_MARK => super::KeyFrom::SnapTap,
-            _ => super::KeyFrom::You,
-        };
+        let from = if k.dwExtraInfo == CITRON_MARK { super::KeyFrom::Citron } else { super::KeyFrom::You };
         if let Some(tx) = KEY_TX.get() {
             let _ = tx.try_send(super::KeyEvent { vk: k.vkCode as u16, down, from });
         }
-        // snaptap only rewrites what your own fingers do
-        let yours = k.flags & LLKHF_INJECTED == 0
-            || (TEST_INPUT.load(Ordering::Relaxed) && from == super::KeyFrom::You);
-        if yours && SNAP_PAIRS.load(Ordering::Relaxed) != 0 {
-            let ext = k.flags & LLKHF_EXTENDED != 0;
-            if snap_key(k.vkCode as u16, down, k.scanCode as u16, ext) {
-                return 1;
-            }
-        }
     }
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
-}
-
-/// snaptap for one of your keys. true: swallow it, the game already has it the right way round.
-fn snap_key(vk: u16, down: bool, scan: u16, ext: bool) -> bool {
-    let pairs = SNAP_PAIRS.load(Ordering::Relaxed);
-    // set_snaptap holds it for a moment while switching; that one key goes through untouched
-    let Ok(mut st) = SNAP.try_lock() else { return false };
-    let act = st.key(pairs, vk, down, (scan, ext));
-    drop(st);
-    if let Some((sc, up)) = act.send {
-        inject(Inject::Key(sc, up));
-    }
-    act.swallow
-}
-
-/// one key by scancode, marked as snaptap's. never call it from a hook (see Inject)
-fn snap_send((scan, ext): (u16, bool), up: bool) {
-    if scan == 0 {
-        return;
-    }
-    let mut flags = KEYEVENTF_SCANCODE;
-    if ext {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    if up {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: SNAP_MARK } },
-    };
-    unsafe {
-        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
-/// turn snaptap on for `pairs` (bit 0 forward and back, bit 1 left and right; 0 turns it off),
-/// with the game's movement keys in the order forward, back, left, right. a key it had lifted
-/// that you still hold goes back down, so turning it off never leaves you stopped.
-pub fn set_snaptap(pairs: u8, keys: [u16; 4]) {
-    let mut st = SNAP.lock().unwrap_or_else(|e| e.into_inner());
-    let press_again = st.stop();
-    if pairs != 0 {
-        // whatever you're already holding counts as held, so the first opposite press works
-        let held = keys.map(|vk| {
-            let down = vk != 0 && unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
-            down.then(|| (unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16, false))
-        });
-        st.start(keys, held);
-    }
-    SNAP_PAIRS.store(pairs, Ordering::Relaxed);
-    drop(st);
-    for sc in press_again {
-        snap_send(sc, false);
-    }
 }
 
 /// every key the hook sees from now on. the first call gets them; later calls get None.
@@ -237,25 +104,6 @@ pub fn key_events() -> Option<mpsc::Receiver<super::KeyEvent>> {
     let (tx, rx) = mpsc::sync_channel(512);
     KEY_TX.set(tx).ok()?;
     Some(rx)
-}
-
-/// preview testing: snaptap takes typed test input and works in any window
-pub fn set_test_input(on: bool) {
-    TEST_INPUT.store(on, Ordering::Relaxed);
-}
-
-pub fn test_input() -> bool {
-    TEST_INPUT.load(Ordering::Relaxed)
-}
-
-/// swallow (or pass on) the wheel from here on
-pub fn set_wheel_block(block: bool) {
-    WHEEL_BLOCK.store(block, Ordering::Relaxed);
-}
-
-/// wheel units turned since the last call, signed (away from you is positive)
-pub fn take_wheel() -> i32 {
-    WHEEL_ACC.swap(0, Ordering::Relaxed)
 }
 
 /// is the button down as the system sees it, our own injected presses included
@@ -266,7 +114,6 @@ pub fn button_down(is_left: bool) -> bool {
 
 /// spawn the hook thread (installs wh_mouse_ll + pumps). returns its tid for shutdown.
 pub fn start_input_hook() -> u32 {
-    start_injector();
     let (tx, rx) = mpsc::channel::<u32>();
     thread::spawn(move || unsafe {
         let hmod = GetModuleHandleW(ptr::null());
@@ -292,7 +139,6 @@ pub fn start_input_hook() -> u32 {
             DispatchMessageW(&msg);
         }
         // must unhook on the same thread that installed it
-        SNAP_PAIRS.store(0, Ordering::Relaxed);
         UnhookWindowsHookEx(hook);
         if !kb_hook.is_null() {
             UnhookWindowsHookEx(kb_hook);
