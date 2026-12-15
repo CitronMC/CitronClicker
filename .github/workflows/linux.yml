@@ -34,8 +34,8 @@ jobs:
       - name: stage binary
         run: |
           mkdir -p dist
-          cp target/release/citron_v2 dist/citron-v2-linux-x86_64
-          chmod +x dist/citron-v2-linux-x86_64
+          cp target/release/citron_v3 dist/citron-v3-linux-x86_64
+          chmod +x dist/citron-v3-linux-x86_64
 
       # publish to a rolling prerelease instead of an artifact (artifact storage quota is full;
       # release assets use separate storage)
@@ -49,4 +49,4 @@ jobs:
             --prerelease \
             --title "Linux dev build" \
             --notes "Auto-built x86_64 Linux binary. chmod +x then run. Needs the user in the 'input' group (sudo usermod -aG input \$USER, then re-login) or run with sudo. Works on X11 and Wayland." \
-            dist/citron-v2-linux-x86_64
+            dist/citron-v3-linux-x86_64

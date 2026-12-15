@@ -6,7 +6,7 @@ An autoclicker and macro tool for Minecraft, written in **Rust + [egui](https://
 
 ## Download
 
-Get `citron_v2.exe` from the [latest release](https://github.com/CitronMC/CitronClicker/releases/latest) and run it. There's nothing to install. With **Update automatically** on, Citron downloads new versions in the background and switches to them the next time it starts. Settings from Citron v2 carry over.
+Get `citron_v3.exe` from the [latest release](https://github.com/CitronMC/CitronClicker/releases/latest) and run it. There's nothing to install. With **Update automatically** on, Citron downloads new versions in the background and switches to them the next time it starts. Settings from Citron v2 carry over.
 
 ## What it does
 

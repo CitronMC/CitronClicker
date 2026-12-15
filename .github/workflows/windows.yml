@@ -23,13 +23,13 @@ jobs:
         run: cargo build --release
 
       - name: stage exe
-        run: Copy-Item target\release\citron_v2.exe citron_v2.exe
+        run: Copy-Item target\release\citron_v3.exe citron_v3.exe
 
       - name: upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: citron_v2-exe
-          path: citron_v2.exe
+          name: citron_v3-exe
+          path: citron_v3.exe
 
       - name: publish release
         if: startsWith(github.ref, 'refs/tags/')
@@ -37,7 +37,7 @@ jobs:
         with:
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
-          files: citron_v2.exe
+          files: citron_v3.exe
           body: |
             ## What's new in ${{ github.ref_name }}
 
@@ -54,4 +54,4 @@ jobs:
 
             Your settings carry over from v2.
 
-            Download `citron_v2.exe` and run it. If you're on an older build with auto-update on, you'll get this one automatically.
+            Download `citron_v3.exe` and run it. If you're on an older build with auto-update on, you'll get this one automatically.
